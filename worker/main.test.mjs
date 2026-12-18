@@ -1,0 +1,868 @@
+// node --test worker/
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtemp, mkdir, writeFile, realpath, readFile, rm, rename, symlink } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
+import activate, { findRepos, git, parseStatus, safeRelPath, splitHunks } from './main.mjs'
+
+test('parseStatus', () => {
+  const out = [
+    '# branch.oid 1234567890abcdef',
+    '# branch.head main',
+    '# branch.upstream origin/main',
+    '# branch.ab +2 -1',
+    '1 M. N... 100644 100644 100644 aaa bbb src/a b.js',
+    '1 .M N... 100644 100644 100644 aaa aaa README.md',
+    '2 R. N... 100644 100644 100644 aaa aaa R100 new.txt',
+    'old.txt',
+    'u UU N... 100644 100644 100644 100644 a b c conflict.txt',
+    '? notes.md',
+    ''
+  ].join('\0')
+  const r = parseStatus(out)
+  assert.equal(r.branch, 'main')
+  assert.equal(r.upstream, 'origin/main')
+  assert.deepEqual([r.ahead, r.behind], [2, 1])
+  assert.deepEqual(r.staged, [{ path: 'src/a b.js', status: 'M' }, { path: 'new.txt', status: 'R', orig: 'old.txt' }])
+  assert.deepEqual(r.changes, [{ path: 'README.md', status: 'M' }, { path: 'notes.md', status: 'U', untracked: true }])
+  assert.deepEqual(r.conflicts, [{ path: 'conflict.txt', status: '!' }])
+})
+
+test('safeRelPath', () => {
+  assert.ok(safeRelPath(path.resolve('/r'), 'a/b.txt'))
+  assert.ok(!safeRelPath('/r', '../x'))
+  assert.ok(!safeRelPath('/r', '/etc/passwd'))
+  assert.ok(!safeRelPath('/r', ''))
+})
+
+test('folder preview follows selection across repositories and keeps pinned diffs separate', async t => {
+  const root = await realpath(await mkdtemp(path.join(tmpdir(), 'workspace-diff-')))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const handlers = {}
+  const opened = []
+  activate({
+    log() {},
+    panels: { handle: (name, fn) => { handlers[name] = fn }, post() {} },
+    host: {
+      async call(method, params) {
+        if (method === 'workspace.readContext') return { workspaceId: 'w' }
+        if (method === 'workspace.list') return { workspaces: [{ id: 'w', kind: 'folder', path: root }] }
+        if (method === 'settings.get') return { settings: {} }
+      }
+    }
+  }, async target => {
+    assert.equal(path.dirname(target), path.join(root, '.orca-workspace-changes'))
+    opened.push(target)
+    return JSON.parse(await readFile(target, 'utf8'))
+  })
+  const file = '[page] test.txt'
+  const [one, two] = ['api', 'web'].map(name => path.join(root, name))
+  for (const repo of [one, two]) {
+    await mkdir(repo)
+    await git(repo, ['init', '-q'])
+    await writeFile(path.join(repo, file), path.basename(repo) + '\n')
+  }
+  await git(one, ['add', '.'])
+  await writeFile(path.join(one, file), 'modified\n')
+  await handlers['scm.status']()
+  const open = handlers['scm.openDiff']
+  const read = handlers['scm.preview']
+  const preview = await open({ repo: one, path: file })
+  const working = await read(preview)
+  assert.match(working.text, /-api\n\+modified/)
+  assert.deepEqual(await read({ ...preview, revision: working.revision }), { unchanged: true })
+  const pinned = await open({ repo: one, path: file, staged: true, pinned: true })
+  assert.notEqual(pinned.id, preview.id)
+  assert.deepEqual(await open({ repo: two, path: file }), preview)
+  assert.equal(opened[0], opened[2])
+  assert.match((await read(preview)).text, /\+web/)
+  assert.match((await read(pinned)).text, /\+api/)
+  await writeFile(path.join(two, file), 'second edit\n')
+  assert.match((await read(preview)).text, /\+second edit/)
+  await git(two, ['add', '.'])
+  assert.equal((await read(preview)).text, '')
+  await Promise.all([open({ repo: one, path: file }), open({ repo: two, path: file, staged: true })])
+  assert.match((await read(preview)).text, /\+second edit/)
+  await assert.rejects(open({ repo: one, path: '../web/wrong' }), /Bad file path/)
+  await assert.rejects(open({ repo: root, path: 'api/file' }), /Unknown repository/)
+  await assert.rejects(open({ repo: one, path: 'absent' }), /no longer available/)
+})
+
+async function previewRepo(t) {
+  const repo = await realpath(await mkdtemp(path.join(tmpdir(), 'workspace-context-')))
+  t.after(() => rm(repo, { recursive: true, force: true }))
+  const handlers = {}
+  const events = []
+  const run = async (args, options) => {
+    const { code, stdout, stderr } = await git(repo, args, options)
+    assert.equal(code, 0, stderr)
+    return stdout
+  }
+  await run(['init', '-q'])
+  await run(['config', 'core.autocrlf', 'false'])
+  await run(['config', 'user.name', 'Test'])
+  await run(['config', 'user.email', 'test@example.invalid'])
+  const worker = activate({
+    log() {},
+    panels: { handle: (name, fn) => { handlers[name] = fn }, post: (name, payload) => events.push({ name, payload }) },
+    host: {
+      async call(method) {
+        if (method === 'workspace.readContext') return { workspaceId: 'w' }
+        if (method === 'workspace.list') return { workspaces: [{ id: 'w', kind: 'folder', path: repo }] }
+        if (method === 'settings.get') return { settings: {} }
+      }
+    }
+  }, async target => JSON.parse(await readFile(target, 'utf8')))
+  t.after(() => worker.dispose())
+  await handlers['scm.status']()
+  return { repo, handlers, events, run, open: (file, options) => handlers['scm.openDiff']({ repo, path: file, ...options }) }
+}
+
+test('status keeps working changes live and refreshes discovery and metadata on demand', async t => {
+  const { repo, handlers, events, run } = await previewRepo(t)
+  const status = handlers['scm.status']
+  await run(['commit', '--allow-empty', '-qm', 'initial'])
+  const initial = (await status()).repos[0]
+  await run(['branch', 'external'])
+  await writeFile(path.join(repo, 'notes.txt'), 'new file\n')
+  const nested = path.join(repo, 'nested')
+  await mkdir(nested)
+  assert.equal((await git(nested, ['init', '-q'])).code, 0)
+  const cached = (await status()).repos
+  assert.deepEqual(cached.map(r => r.path), [repo])
+  assert.deepEqual(cached[0].branches, initial.branches)
+  assert.ok(cached[0].changes.some(change => change.path === 'notes.txt' && change.untracked))
+  const forced = (await status({ skip: [repo], force: true })).repos
+  assert.deepEqual(forced.map(r => r.path), [repo, nested])
+  assert.ok(forced[0].branches.local.some(branch => branch.name === 'external'))
+
+  await handlers['scm.run']({ repo, action: 'addRemote', name: 'local', url: nested })
+  assert.ok(events.some(event => event.name === 'scm.refresh' && event.payload.repo === repo))
+  assert.deepEqual((await status()).repos[0].remotes, ['local'])
+  await rm(nested, { recursive: true })
+  assert.deepEqual((await status()).repos.map(r => r.path), [repo])
+})
+
+test('commit previews use historical paths and the first parent across renames, additions and deletions', async t => {
+  const { repo, handlers, run, open } = await previewRepo(t)
+  const { 'scm.preview': preview, 'scm.context': context, 'scm.patchPage': page, 'scm.show': show, 'scm.log': log,
+    'scm.hunk': hunk, 'scm.navigate': navigate } = handlers
+  const old = '[old].txt'
+  const file = '[renamed].txt'
+  const values = Array.from({ length: 25 }, (_, i) => `line ${i + 1}`)
+  await writeFile(path.join(repo, old), values.join('\n') + '\n')
+  const extras = Array.from({ length: 8 }, (_, i) => `related-${i}.txt`)
+  await Promise.all(extras.map(name => writeFile(path.join(repo, name), name + '\n')))
+  await run(['add', '-A'])
+  await run(['commit', '-qm', 'original'])
+  const first = (await run(['rev-parse', 'HEAD'])).trim()
+  await rename(path.join(repo, old), path.join(repo, file))
+  await run(['add', '-A'])
+  await run(['commit', '-qm', 'rename'])
+  const renameCommit = (await run(['rev-parse', 'HEAD'])).trim()
+  const main = (await run(['branch', '--show-current'])).trim()
+  await run(['switch', '-qc', 'side'])
+  const longLine = 'x'.repeat(212_000)
+  await writeFile(path.join(repo, file), 'side version\n')
+  await run(['commit', '-qam', 'side edit'])
+  await run(['switch', '-q', main])
+  await writeFile(path.join(repo, file), 'main version\n')
+  await writeFile(path.join(repo, 'main.txt'), 'main only\n')
+  await run(['add', '-A'])
+  await run(['commit', '-qm', 'main edit'])
+  assert.equal((await git(repo, ['merge', '-q', '--no-ff', '--no-edit', 'side'])).code, 1)
+  await writeFile(path.join(repo, file), longLine + '\n')
+  await run(['add', '-A'])
+  await run(['commit', '-qm', 'resolved merge'])
+  const merge = (await run(['rev-parse', 'HEAD'])).trim()
+  await run(['rm', '-q', '--', file])
+  await run(['commit', '-qm', 'delete'])
+  const deletion = (await run(['rev-parse', 'HEAD'])).trim()
+  const attributes = path.join(repo, '.gitattributes')
+  await writeFile(attributes, '*.txt -diff\n')
+
+  const history = (await log({ repo, path: file })).commits
+  assert.deepEqual(history.find(commit => commit.subject === 'rename')?.orig, old)
+  assert.equal(history.find(commit => commit.subject === 'original')?.path, old)
+  assert.equal(history.find(commit => commit.subject === 'resolved merge')?.path, file)
+  assert.deepEqual((await show({ repo, hash: merge })).files, [{ status: 'M', path: file }])
+
+  const tab = await open(old, { hash: first.slice(0, 8) })
+  const added = await preview(tab)
+  assert.equal(added.commit, first)
+  assert.equal(added.status, 'A')
+  assert.deepEqual(context({ ...tab, revision: added.revision, start: 20, count: 2 }), { lines: values.slice(19, 21) })
+  assert.deepEqual(await open(file, { hash: renameCommit, orig: old }), tab)
+  const renamed = await preview(tab)
+  assert.equal(renamed.orig, old)
+  assert.match(renamed.text, /similarity index 100%/)
+  assert.match(renamed.text, /rename from \[old\]\.txt/)
+  await assert.rejects(open(file, { hash: renameCommit, orig: 'wrong.txt' }), { code: 'unavailable' })
+  await assert.rejects(open(file, { hash: renameCommit, orig: '../old.txt' }), { code: 'invalid_params' })
+
+  const pin = await open(file, { hash: merge, pinned: true })
+  const deleted = await open(file, { hash: deletion, pinned: true })
+  assert.notEqual(pin.id, deleted.id)
+  const read = await preview(pin)
+  assert.equal(read.commit, merge)
+  assert.equal(read.lineCount, 1)
+  assert.ok(read.patchLength > read.text.length)
+  assert.match(page({ ...pin, revision: read.revision, offset: read.text.length }).text, /x+\n$/)
+  const removed = await preview(deleted)
+  assert.equal(removed.status, 'D')
+  assert.equal(removed.lineCount, 0)
+  assert.equal(read.canEditHunks, undefined)
+  await assert.rejects(hunk({ ...pin, revision: read.revision, index: 0, action: 'stage' }), { code: 'invalid_params' })
+  assert.throws(() => navigate({ ...pin, revision: read.revision, direction: -1 }), { code: 'invalid_params' })
+  for (const name of extras) await preview(await open(name, { hash: first, pinned: true }))
+  assert.match((await page({ ...pin, revision: read.revision, offset: read.text.length })).text, /x+\n$/)
+  assert.deepEqual(await context({ ...deleted, revision: removed.revision, start: 1, count: 1 }), { lines: [] })
+  assert.deepEqual(await preview({ ...pin, revision: read.revision }), { unchanged: true })
+  await rm(attributes)
+  assert.equal(await run(['status', '--porcelain']), '')
+})
+
+test('hunk actions apply only the selected current hunk of tracked text', async t => {
+  const { repo, handlers, events, run, open } = await previewRepo(t)
+  const { 'scm.preview': preview, 'scm.hunk': hunk, 'scm.navigate': navigate } = handlers
+  const file = '[content].txt'
+  const target = path.join(repo, file)
+  const lines = Array.from({ length: 40 }, (_, i) => `line ${i + 1}`)
+  await writeFile(target, lines.join('\n') + '\n')
+  await run(['add', '-A'])
+  await run(['commit', '-qm', 'original'])
+  lines[2] = 'first edit'
+  lines[31] = 'second edit'
+  await writeFile(target, lines.join('\n') + '\n')
+  const tab = await open(file)
+  let read = await preview(tab)
+  assert.equal(read.canEditHunks, true)
+  assert.deepEqual(navigate({ ...tab, revision: read.revision, direction: 1 }), { ok: true })
+  assert.deepEqual(events.at(-1), { name: 'scm.navigate', payload: { repo, path: file, staged: false, direction: 1 } })
+  await assert.rejects(hunk({ ...tab, revision: read.revision, index: 2, action: 'stage' }), { code: 'invalid_params' })
+  lines[31] = 'changed outside Orca'
+  await writeFile(target, lines.join('\n') + '\n')
+  await assert.rejects(hunk({ ...tab, revision: read.revision, index: 0, action: 'stage' }), { code: 'conflict' })
+  assert.equal(await run(['diff', '--cached']), '')
+  read = await preview(tab)
+  assert.deepEqual(await hunk({ ...tab, revision: read.revision, index: 0, action: 'stage' }), { ok: true })
+  assert.deepEqual(events.at(-2), { name: 'scm.changed', payload: tab })
+  assert.deepEqual(events.at(-1), { name: 'scm.refresh', payload: { repo } })
+  assert.match(await run(['diff', '--cached']), /\+first edit/)
+  assert.doesNotMatch(await run(['diff', '--cached']), /changed outside Orca/)
+  read = await preview(tab)
+  assert.deepEqual(await hunk({ ...tab, revision: read.revision, index: 0, action: 'discard' }), { ok: true })
+  assert.doesNotMatch(await readFile(target, 'utf8'), /changed outside Orca/)
+  const staged = await open(file, { staged: true, pinned: true })
+  const stagedDiff = await preview(staged)
+  assert.equal(stagedDiff.canEditHunks, true)
+  await assert.rejects(hunk({ ...staged, revision: stagedDiff.revision, index: 0, action: 'discard' }), { code: 'invalid_params' })
+  assert.deepEqual(await hunk({ ...staged, revision: stagedDiff.revision, index: 0, action: 'unstage' }), { ok: true })
+  assert.equal(await run(['diff', '--cached']), '')
+  assert.match(await run(['diff']), /\+first edit/)
+
+  await writeFile(target, Buffer.from([65, 0, 66, 10]))
+  assert.equal((await preview(tab)).canEditHunks, undefined)
+  await writeFile(target, 'a'.repeat(12 * 1024 * 1024) + '\n')
+  assert.equal((await preview(tab)).canEditHunks, undefined)
+})
+
+test('discarding a nested text hunk preserves CRLF and unrelated changes with diff.noprefix set', async t => {
+  const { repo, handlers, run, open } = await previewRepo(t)
+  const file = 'sub/crlf.txt'
+  const target = path.join(repo, file)
+  const unrelated = path.join(repo, 'crlf.txt')
+  const lines = Array.from({ length: 40 }, (_, i) => `line ${i + 1}`)
+  const writeLines = () => writeFile(target, lines.join('\r\n') + '\r\n')
+  await run(['config', 'diff.noprefix', 'true'])
+  await run(['config', 'diff.mnemonicPrefix', 'true'])
+  await mkdir(path.dirname(target))
+  await writeFile(path.join(repo, '.gitattributes'), '*.txt text eol=crlf\n')
+  await writeLines()
+  await writeFile(unrelated, await readFile(target))
+  await run(['add', '-A'])
+  await run(['commit', '-qm', 'original'])
+  lines[2] = 'keep this edit'
+  lines[31] = 'discard this edit'
+  await writeLines()
+  const untouched = await readFile(target, 'utf8')
+  await writeFile(unrelated, untouched)
+  const tab = await open(file)
+  const read = await handlers['scm.preview'](tab)
+  assert.equal(read.canEditHunks, true)
+  await handlers['scm.hunk']({ ...tab, revision: read.revision, index: 1, action: 'discard' })
+  lines[31] = 'line 32'
+  assert.equal(await readFile(target, 'utf8'), lines.join('\r\n') + '\r\n')
+  assert.equal(await readFile(unrelated, 'utf8'), untouched)
+  assert.equal(await run(['diff', '--cached']), '')
+})
+
+test('preview context uses the current 67,000-line new side across staging and selection changes', async t => {
+  const { repo, handlers, run, open } = await previewRepo(t)
+  const file = '[café] notes.txt'
+  const target = path.join(repo, file)
+  const lines = Array.from({ length: 67_000 }, (_, i) => 'line ' + (i + 1))
+  const context = handlers['scm.context']
+  const preview = handlers['scm.preview']
+  await writeFile(target, lines.join('\r\n') + '\r\n')
+  await run(['add', '--', file])
+  await run(['commit', '-qm', 'initial'])
+  lines[9] = 'index edit'
+  await writeFile(target, lines.join('\r\n') + '\r\n')
+  await run(['add', '--', file])
+  lines[32_000] = 'working edit 😀'
+  lines[66_999] = ''
+  await writeFile(target, lines.join('\r\n') + '\r\n')
+  const workingTab = await open(file)
+  const stagedTab = await open(file, { staged: true, pinned: true })
+  const working = await preview(workingTab)
+  const staged = await preview(stagedTab)
+  assert.equal(working.lineCount, lines.length)
+  assert.equal(staged.lineCount, lines.length)
+  assert.deepEqual(context({ ...working, ...workingTab, start: 32_001, count: 128 }), { lines: lines.slice(32_000, 32_128) })
+  assert.deepEqual(context({ ...working, ...workingTab, start: 66_999, count: 128 }), { lines: ['line 66999', ''] })
+  assert.deepEqual(context({ ...staged, ...stagedTab, start: 32_001, count: 2 }), { lines: ['line 32001', 'line 32002'] })
+  assert.deepEqual(context({ ...staged, ...stagedTab, start: 67_001, count: 1 }), { lines: [] })
+  assert.throws(() => context({ ...working, ...stagedTab, start: 1, count: 1 }), { code: 'unavailable' })
+  assert.throws(() => context({ ...working, ...workingTab, start: 1, count: 129 }), { code: 'invalid_params' })
+  assert.deepEqual(await preview({ ...workingTab, revision: working.revision }), { unchanged: true })
+
+  lines[32_000] = 'another edit 😀'
+  await writeFile(target, lines.join('\r\n'))
+  const next = await preview({ ...workingTab, revision: working.revision })
+  assert.equal(next.lineCount, 66_999)
+  assert.notEqual(next.revision, working.revision)
+  assert.throws(() => context({ ...working, ...workingTab, start: 1, count: 1 }), { code: 'unavailable' })
+  assert.deepEqual(context({ ...next, ...workingTab, start: 32_001, count: 1 }), { lines: ['another edit 😀'] })
+  assert.deepEqual(await preview({ ...stagedTab, revision: staged.revision }), { unchanged: true })
+
+  const attributes = path.join(repo, '.gitattributes')
+  await writeFile(attributes, '*.txt -diff\n')
+  const markedBinary = await preview({ ...workingTab, revision: next.revision })
+  assert.notEqual(markedBinary.revision, next.revision)
+  assert.match(markedBinary.text, /Binary files/)
+  assert.equal(markedBinary.lineCount, undefined)
+  assert.throws(() => context({ ...next, ...workingTab, start: 1, count: 1 }), { code: 'unavailable' })
+  await rm(attributes)
+
+  await rm(target)
+  const removed = await preview(workingTab)
+  assert.equal(removed.lineCount, 0)
+  assert.deepEqual(context({ ...removed, ...workingTab, start: 1, count: 1 }), { lines: [] })
+  await run(['add', '--', file])
+  const stagedRemoval = await preview(stagedTab)
+  assert.equal(stagedRemoval.lineCount, 0)
+  const clean = await preview(workingTab)
+  assert.equal(clean.text, '')
+  assert.equal(clean.lineCount, undefined)
+  await writeFile(path.join(repo, 'second.txt'), 'selected without newline')
+  assert.deepEqual(await open('second.txt'), workingTab)
+  assert.throws(() => context({ ...removed, ...workingTab, start: 1, count: 1 }), { code: 'unavailable' })
+  const selected = await preview(workingTab)
+  assert.equal(selected.lineCount, 1)
+  assert.deepEqual(context({ ...selected, ...workingTab, start: 1, count: 1 }), { lines: ['selected without newline'] })
+})
+
+test('large text preview pages reconstruct the patch and preserve truncation above the capture cap', async t => {
+  const { repo, handlers, run, open } = await previewRepo(t)
+  const target = path.join(repo, 'large.txt')
+  const preview = handlers['scm.preview']
+  const page = handlers['scm.patchPage']
+  await writeFile(target, 'a\n')
+  const tab = await open('large.txt')
+  const initial = await preview(tab)
+  const lineOffset = initial.text.lastIndexOf('\n+a\n') + 2
+  await writeFile(target, 'a'.repeat(199_999 - lineOffset) + '😀' + 'b'.repeat(310_000) + '\n')
+  const large = await preview(tab)
+  assert.equal(large.lineCount, 1)
+  assert.equal(large.truncated, true)
+  assert.equal(large.text.length, 199_999)
+  const previous = { ...tab, revision: large.revision }
+  let patch = large.text
+  while (patch.length < large.patchLength) {
+    const { text } = page({ ...previous, offset: patch.length })
+    assert.ok(text.length > 0 && text.length <= 200_000)
+    patch += text
+  }
+  assert.equal(patch.length, large.patchLength)
+  assert.match(patch, /a😀b/)
+  assert.match(patch, /b{40}\n$/)
+  assert.throws(() => page({ ...previous, offset: 200_000 }), { code: 'invalid_params' })
+  assert.deepEqual(await preview(previous), { unchanged: true })
+  await writeFile(target, 'a'.repeat(199_999 - lineOffset) + '😀' + 'b'.repeat(309_999) + 'c\n')
+  const edited = await preview(previous)
+  assert.notEqual(edited.revision, large.revision)
+  assert.throws(() => page({ ...previous, offset: large.text.length }), { code: 'unavailable' })
+
+  await writeFile(target, 'a'.repeat(12 * 1024 * 1024) + '\n')
+  const tooLarge = await preview(tab)
+  assert.equal(tooLarge.truncated, true)
+  assert.equal(tooLarge.patchLength, undefined)
+  assert.equal(tooLarge.lineCount, undefined)
+  assert.throws(() => page({ ...tab, revision: tooLarge.revision, offset: tooLarge.text.length }), { code: 'invalid_params' })
+  await writeFile(target, Buffer.from([65, 0, 66, 10]))
+  const binary = await preview(tab)
+  assert.equal(binary.lineCount, undefined)
+  assert.match(binary.text, /Binary files/)
+
+  const oid = (await run(['hash-object', '-w', '--stdin'], { input: '../outside.txt' })).trim()
+  await run(['update-index', '--add', '--cacheinfo', '120000,' + oid + ',link.txt'])
+  const link = await open('link.txt', { staged: true })
+  const linkDiff = await preview(link)
+  assert.equal(linkDiff.lineCount, undefined)
+  assert.throws(() => handlers['scm.context']({ ...link, revision: linkDiff.revision, start: 1, count: 1 }), { code: 'unavailable' })
+})
+
+test('working-tree preview rejects paths through a Windows junction', { skip: process.platform !== 'win32' }, async t => {
+  const { repo, handlers, run, open } = await previewRepo(t)
+  const outside = await realpath(await mkdtemp(path.join(tmpdir(), 'workspace-outside-')))
+  t.after(() => rm(outside, { recursive: true, force: true }))
+  const folder = path.join(repo, 'dir')
+  const file = 'dir/file.txt'
+  await mkdir(folder)
+  await writeFile(path.join(repo, file), 'tracked\n')
+  await run(['add', '--', file])
+  await run(['commit', '-qm', 'initial'])
+  await writeFile(path.join(repo, file), 'edited\n')
+  const tab = await open(file)
+  const previous = await handlers['scm.preview'](tab)
+  await rm(path.join(repo, file))
+  await rm(folder, { recursive: true })
+  await writeFile(path.join(outside, 'file.txt'), 'outside\n')
+  await symlink(outside, folder, 'junction')
+  await assert.rejects(handlers['scm.preview']({ ...tab, revision: previous.revision }), /symbolic link/)
+  assert.throws(() => handlers['scm.context']({ ...tab, revision: previous.revision, start: 1, count: 1 }), { code: 'unavailable' })
+  await assert.rejects(handlers['scm.diff']({ repo, path: file }), /symbolic link/)
+})
+
+test('finds nested repos and runs actions end to end', async () => {
+  const root = await realpath(await mkdtemp(path.join(tmpdir(), 'scm-')))
+  const init = async (dir) => {
+    await mkdir(dir, { recursive: true })
+    await git(dir, ['init', '-q', '-b', 'main'])
+    await git(dir, ['config', 'user.email', 't@example.com'])
+    await git(dir, ['config', 'user.name', 'T'])
+  }
+  await init(path.join(root, 'api'))
+  await init(path.join(root, 'apps', 'web'))
+  await init(path.join(root, 'node_modules', 'dep')) // skipped
+  await writeFile(path.join(root, 'api', 'x.txt'), 'hi\n')
+
+  assert.deepEqual((await findRepos(root, 3)).sort(), [path.join(root, 'api'), path.join(root, 'apps', 'web')])
+  assert.deepEqual(await findRepos(root, 1), [path.join(root, 'api')])
+
+  const handlers = {}
+  activate({
+    log() {},
+    panels: { handle: (name, fn) => { handlers[name] = fn }, post() {} },
+    host: {
+      async call(method, params) {
+        if (method === 'workspace.readContext') return { workspaceId: 'w', displayName: 'mono', branch: '' }
+        if (method === 'workspace.list') return { workspaces: [{ id: 'w', kind: 'folder', name: 'mono', path: root, branch: null, hostId: null }] }
+        if (method === 'settings.get') return { settings: { scanDepth: 3 } }
+        if (method === 'editor.open') return { opened: params }
+      }
+    }
+  })
+  const repoOf = async (name) => (await handlers['scm.status']()).repos.find((r) => r.path.endsWith(name))
+  const api = path.join(root, 'api')
+
+  assert.deepEqual((await repoOf('api')).changes, [{ path: 'x.txt', status: 'U', untracked: true }])
+  assert.match((await handlers['scm.diff']({ repo: api, path: 'x.txt', untracked: true })).text, /\+hi/)
+  await handlers['scm.run']({ repo: api, action: 'stage', paths: ['x.txt'] })
+  assert.equal((await repoOf('api')).staged[0].status, 'A')
+  await handlers['scm.run']({ repo: api, action: 'commit', message: 'first' })
+  const after = await repoOf('api')
+  assert.equal(after.staged.length + after.changes.length, 0)
+  assert.ok(after.oid)
+
+  await writeFile(path.join(api, 'x.txt'), 'changed\n')
+  await handlers['scm.run']({ repo: api, action: 'discard', paths: ['x.txt'] })
+  assert.equal((await repoOf('api')).changes.length, 0)
+
+  // Branches: create, commit there, switch back, merge, delete.
+  const run = (action, extra) => handlers['scm.run']({ repo: api, action, ...extra })
+  await run('createBranch', { branch: 'feat/x' })
+  assert.equal((await repoOf('api')).branch, 'feat/x')
+  await writeFile(path.join(api, 'y.txt'), 'y\n')
+  await run('commit', { message: 'add y', all: true })
+  await run('switch', { branch: 'main' })
+  await assert.rejects(run('deleteBranch', { branch: 'feat/x' }), /not fully merged/)
+  await run('merge', { branch: 'feat/x' })
+  await run('deleteBranch', { branch: 'feat/x' })
+  let st = await repoOf('api')
+  assert.deepEqual(st.branches.local.map((b) => [b.name, b.current]), [['main', true]])
+  await assert.rejects(run('createBranch', { branch: 'bad..name' }), /not a valid branch name/)
+  await assert.rejects(run('createBranch', { branch: '-f' }), /Invalid branch name/)
+  await assert.rejects(run('switch', { branch: 'nope' }), /doesn't exist/)
+
+  // Amend and undo.
+  await run('commit', { amend: true, message: 'add y (amended)' })
+  let log = (await handlers['scm.log']({ repo: api })).commits
+  assert.deepEqual(log.map((c) => c.subject), ['add y (amended)', 'first'])
+  await run('undoCommit')
+  st = await repoOf('api')
+  assert.deepEqual(st.staged.map((f) => f.path), ['y.txt'])
+
+  // Stash and pop.
+  await run('stash', { message: 'wip y' })
+  st = await repoOf('api')
+  assert.equal(st.staged.length, 0)
+  assert.equal(st.stashes.length, 1)
+  assert.match(st.stashes[0].message, /wip y/)
+  await run('stashPop', { index: 0 })
+  st = await repoOf('api')
+  assert.equal(st.stashes.length, 0)
+  assert.ok(st.staged.length + st.changes.length > 0)
+  await assert.rejects(run('stashDrop', { index: -1 }), /Invalid stash/)
+
+  await run('commit', { message: 'add y again', all: true })
+
+  // Remote: add a bare one, publish, then a second clone pushes and we pull/sync.
+  const bare = path.join(root, '..', `${path.basename(root)}-remote.git`)
+  await git(root, ['init', '-q', '--bare', '-b', 'main', bare])
+  await assert.rejects(run('addRemote', { name: 'bad name', url: bare }), /remote name/)
+  await assert.rejects(run('addRemote', { name: 'x', url: 'ext::sh -c touch% /tmp/pwned' }), /not a URL/)
+  await run('addRemote', { name: 'origin', url: bare })
+  st = await repoOf('api')
+  assert.deepEqual(st.remotes, ['origin'])
+  assert.equal(st.upstream, null)
+  await run('publish', { remote: 'origin' })
+  st = await repoOf('api')
+  assert.equal(st.upstream, 'origin/main')
+
+  // Clone the remote into the folder; the scan then finds it.
+  await assert.rejects(handlers['scm.clone']({ url: '--upload-pack=x', dir: 'c' }), /not a URL/)
+  await handlers['scm.clone']({ url: bare, dir: 'other' })
+  const other = (await handlers['scm.status']()).repos.find((r) => r.path.endsWith('other'))
+  assert.equal(other.branch, 'main')
+  await git(other.path, ['config', 'user.email', 't@example.com'])
+  await git(other.path, ['config', 'user.name', 'T'])
+  await writeFile(path.join(other.path, 'z.txt'), 'z\n')
+  await handlers['scm.run']({ repo: other.path, action: 'commit', message: 'add z', all: true, then: 'push' })
+
+  await run('fetch')
+  st = await repoOf('api')
+  assert.equal(st.behind, 1)
+  await run('pull')
+  assert.equal((await repoOf('api')).behind, 0)
+
+  // Tags.
+  await run('createTag', { name: 'v1.0.0', message: 'first release' })
+  await run('createTag', { name: 'light' })
+  assert.deepEqual((await handlers['scm.tags']({ repo: api })).tags.sort(), ['light', 'v1.0.0'])
+  await run('pushTags', { remote: 'origin' })
+  await run('deleteRemoteTag', { remote: 'origin', name: 'light' })
+  await run('deleteTag', { name: 'light' })
+  assert.deepEqual((await handlers['scm.tags']({ repo: api })).tags, ['v1.0.0'])
+  await run('switch', { branch: 'v1.0.0' })
+  assert.equal((await repoOf('api')).detached, true)
+  await run('switch', { branch: 'main' })
+
+  // Rebase that stops on a conflict, then abort.
+  await run('createBranch', { branch: 'side' })
+  await writeFile(path.join(api, 'x.txt'), 'side\n')
+  await run('commit', { message: 'side', all: true })
+  await run('switch', { branch: 'main' })
+  await writeFile(path.join(api, 'x.txt'), 'main\n')
+  await run('commit', { message: 'main', all: true })
+  await run('switch', { branch: 'side' })
+  await assert.rejects(run('rebase', { branch: 'main' }))
+  st = await repoOf('api')
+  assert.equal(st.state, 'rebase')
+  assert.equal(st.conflicts.length, 1)
+  await run('rebaseAbort')
+  st = await repoOf('api')
+  assert.equal(st.state, null)
+  await run('renameBranch', { branch: 'side-2' })
+  assert.equal((await repoOf('api')).branch, 'side-2')
+  await run('switch', { branch: 'main' })
+
+  // Sync pushes the local "main" commit.
+  await run('sync')
+  assert.equal((await repoOf('api')).ahead, 0)
+
+  // Stash modes and clear; discard all.
+  await writeFile(path.join(api, 'x.txt'), 'dirty\n')
+  await writeFile(path.join(api, 'new.txt'), 'new\n')
+  await run('stash', { mode: 'tracked' })
+  st = await repoOf('api')
+  assert.deepEqual(st.changes.map((f) => f.path), ['new.txt']) // untracked stays
+  await run('stash', { mode: 'untracked', message: 'all of it' })
+  assert.equal((await repoOf('api')).stashes.length, 2)
+  await run('stashApply', { index: 1 })
+  await run('stashClear')
+  assert.equal((await repoOf('api')).stashes.length, 0)
+  await writeFile(path.join(api, 'new2.txt'), 'n\n')
+  await run('discardAll')
+  st = await repoOf('api')
+  assert.equal(st.changes.length, 0)
+
+  assert.deepEqual((await handlers['scm.open']({ repo: api, path: 'x.txt' })).opened, { workspaceId: 'w', path: 'api/x.txt' })
+  await assert.rejects(handlers['scm.open']({ repo: api, path: '../apps/web/x' }), /Bad file path/)
+
+  const out = (await handlers['scm.output']()).entries
+  assert.ok(out.some((e) => e.cmd === 'git stash clear'))
+
+  await assert.rejects(handlers['scm.run']({ repo: api, action: 'constructor' }), /Unknown action/)
+  await assert.rejects(handlers['scm.run']({ repo: '/etc', action: 'stage' }), /Unknown repository/)
+  await assert.rejects(handlers['scm.run']({ repo: api, action: 'stage', paths: ['../web/x'] }), /Bad file path/)
+  await assert.rejects(handlers['scm.run']({ repo: api, action: 'rm' }), /Unknown action/)
+})
+
+test('resolves conflicts by side and skips collapsed repos', async () => {
+  const root = await realpath(await mkdtemp(path.join(tmpdir(), 'scm-')))
+  const repo = path.join(root, 'r')
+  await mkdir(repo)
+  for (const args of [['init', '-q', '-b', 'main'], ['config', 'user.email', 't@example.com'], ['config', 'user.name', 'T']]) await git(repo, args)
+  const handlers = {}
+  activate({
+    log() {},
+    panels: { handle: (name, fn) => { handlers[name] = fn }, post() {} },
+    host: {
+      async call(method) {
+        if (method === 'workspace.readContext') return { workspaceId: 'w', displayName: 'r', branch: '' }
+        if (method === 'workspace.list') return { workspaces: [{ id: 'w', kind: 'folder', name: 'r', path: root, branch: null, hostId: null }] }
+        if (method === 'settings.get') return { settings: {} }
+      }
+    }
+  })
+  const status = async () => (await handlers['scm.status']()).repos[0]
+  const run = (action, extra) => handlers['scm.run']({ repo, action, ...extra })
+  const read = (f) => import('node:fs/promises').then((fs) => fs.readFile(path.join(repo, f), 'utf8'))
+
+  await writeFile(path.join(repo, 'a.txt'), 'base\n')
+  await writeFile(path.join(repo, 'gone.txt'), 'base\n')
+  await status()
+  await run('commit', { message: 'base', all: true })
+  await run('createBranch', { branch: 'other' })
+  await writeFile(path.join(repo, 'a.txt'), 'other\n')
+  await git(repo, ['rm', '-q', 'gone.txt'])
+  await run('commit', { message: 'other', all: true })
+  await run('switch', { branch: 'main' })
+  await writeFile(path.join(repo, 'a.txt'), 'main\n')
+  await writeFile(path.join(repo, 'gone.txt'), 'main\n')
+  await run('commit', { message: 'main', all: true })
+
+  await assert.rejects(run('merge', { branch: 'other' }))
+  assert.deepEqual((await status()).conflicts.map((f) => f.path).sort(), ['a.txt', 'gone.txt'])
+  await assert.rejects(run('resolve', { paths: ['a.txt'], side: 'mine' }), /ours or theirs/)
+  await run('resolve', { paths: ['a.txt', 'gone.txt'], side: 'theirs' })
+  let st = await status()
+  assert.equal(st.conflicts.length, 0)
+  assert.equal(await read('a.txt'), 'other\n')
+  assert.deepEqual(st.staged.map((f) => [f.path, f.status]).sort(), [['a.txt', 'M'], ['gone.txt', 'D']]) // theirs deleted it
+  await run('mergeAbort')
+
+  await assert.rejects(run('merge', { branch: 'other' }))
+  await run('resolve', { paths: ['a.txt', 'gone.txt'], side: 'ours' })
+  st = await status()
+  assert.equal(st.conflicts.length, 0)
+  assert.equal(await read('a.txt'), 'main\n')
+  assert.equal(await read('gone.txt'), 'main\n')
+  await run('commit', { message: 'merged' })
+
+  // Hunks: two separate edits in one file.
+  const lines = Array.from({ length: 30 }, (_, i) => `line ${i}`)
+  await writeFile(path.join(repo, 'h.txt'), lines.join('\n') + '\n')
+  await run('commit', { message: 'h', all: true })
+  lines[1] = 'first edit'
+  lines[25] = 'second edit'
+  await writeFile(path.join(repo, 'h.txt'), lines.join('\n') + '\n')
+  const diff = async (staged) => splitHunks((await handlers['scm.diff']({ repo, path: 'h.txt', staged })).text).hunks
+  const [first, second] = await diff(false)
+  assert.match(first, /\+first edit/)
+  assert.match(second, /\+second edit/)
+  await assert.rejects(run('hunk', { path: 'h.txt', hunk: '@@ -1 +1 @@\n-x\n+y\n' }), /moved on/)
+  await run('hunk', { path: 'h.txt', hunk: first })
+  assert.deepEqual(await diff(true), [first])
+  assert.deepEqual(await diff(false), [second])
+  await run('hunk', { path: 'h.txt', hunk: second, discard: true })
+  assert.deepEqual(await diff(false), [])
+  await run('hunk', { path: 'h.txt', hunk: first, staged: true })
+  assert.equal((await diff(false)).length, 1)
+  assert.equal((await diff(true)).length, 0)
+  assert.doesNotMatch(await read('h.txt'), /second edit/)
+
+  const skipped = (await handlers['scm.status']({ skip: [repo] })).repos[0]
+  assert.deepEqual(skipped, { path: repo, stale: true })
+})
+
+test('commit details, commit actions, file history and .gitignore', async () => {
+  const root = await realpath(await mkdtemp(path.join(tmpdir(), 'scm-')))
+  const repo = path.join(root, 'r')
+  await mkdir(repo)
+  for (const args of [['init', '-q', '-b', 'main'], ['config', 'user.email', 't@example.com'], ['config', 'user.name', 'T']]) await git(repo, args)
+  const handlers = {}
+  activate({
+    log() {},
+    panels: { handle: (name, fn) => { handlers[name] = fn }, post() {} },
+    host: {
+      async call(method) {
+        if (method === 'workspace.readContext') return { workspaceId: 'w', displayName: 'r', branch: '' }
+        if (method === 'workspace.list') return { workspaces: [{ id: 'w', kind: 'folder', name: 'r', path: root, branch: null, hostId: null }] }
+        if (method === 'settings.get') return { settings: {} }
+      }
+    }
+  })
+  const status = async () => (await handlers['scm.status']()).repos[0]
+  const run = (action, extra) => handlers['scm.run']({ repo, action, ...extra })
+  const log = async (extra) => (await handlers['scm.log']({ repo, ...extra })).commits
+  const { readFile } = await import('node:fs/promises')
+
+  await status()
+  await writeFile(path.join(repo, 'a.txt'), '1\n')
+  await run('commit', { message: 'one', all: true })
+  await writeFile(path.join(repo, 'a.txt'), '2\n')
+  await writeFile(path.join(repo, 'b.txt'), 'b\n')
+  await run('commit', { message: 'two', all: true })
+  await git(repo, ['mv', 'b.txt', 'c.txt'])
+  await run('commit', { message: 'rename' })
+
+  // Details.
+  const [rename, two, one] = await log()
+  const shown = await handlers['scm.show']({ repo, hash: two.hash })
+  assert.equal(shown.message, 'two')
+  assert.equal(shown.author, 'T')
+  assert.deepEqual(shown.files, [{ status: 'M', path: 'a.txt' }, { status: 'A', path: 'b.txt' }])
+  assert.deepEqual((await handlers['scm.show']({ repo, hash: rename.hash })).files, [{ status: 'R', orig: 'b.txt', path: 'c.txt' }])
+  assert.match((await handlers['scm.show']({ repo, hash: one.hash, path: 'a.txt' })).text, /\+1/) // root commit
+  await assert.rejects(handlers['scm.show']({ repo, hash: '--all' }), /Invalid commit/)
+  await assert.rejects(handlers['scm.show']({ repo, hash: 'deadbeef' }), /doesn't exist/)
+
+  // File history follows the rename.
+  assert.deepEqual((await log({ path: 'c.txt' })).map((c) => c.subject), ['rename', 'two'])
+  assert.deepEqual((await log({ path: 'a.txt' })).map((c) => c.subject), ['two', 'one'])
+
+  // Branch from a commit, cherry-pick it back, revert, reset, detached checkout.
+  await run('createBranch', { branch: 'old', base: one.hash })
+  assert.equal(await readFile(path.join(repo, 'a.txt'), 'utf8'), '1\n')
+  await writeFile(path.join(repo, 'd.txt'), 'd\n')
+  await run('commit', { message: 'from old', all: true })
+  const [fromOld] = await log()
+  await run('switch', { branch: 'main' })
+  await run('cherryPick', { hash: fromOld.hash })
+  assert.equal((await log())[0].subject, 'from old')
+  await run('revertCommit', { hash: (await log())[0].hash })
+  assert.match((await log())[0].subject, /^Revert "from old"/)
+  await assert.rejects(run('resetTo', { hash: rename.hash, mode: 'hard' }), /soft or mixed/)
+  await run('resetTo', { hash: rename.hash, mode: 'soft' })
+  let st = await status()
+  assert.equal((await log())[0].subject, 'rename')
+  assert.equal(st.staged.length + st.changes.length, 0) // pick + revert cancel out
+  await run('checkoutCommit', { hash: two.hash })
+  assert.equal((await status()).detached, true)
+  await run('switch', { branch: 'main' })
+
+  // Cherry-pick that conflicts, then abort.
+  await run('switch', { branch: 'old' })
+  await writeFile(path.join(repo, 'a.txt'), 'old side\n')
+  await run('commit', { message: 'old a', all: true })
+  const [oldA] = await log()
+  await run('switch', { branch: 'main' })
+  await assert.rejects(run('cherryPick', { hash: oldA.hash }))
+  assert.equal((await status()).state, 'cherry-pick')
+  await run('cherryPickAbort')
+  assert.equal((await status()).state, null)
+
+  // Blame: committed lines name their commit, edited lines are not committed yet.
+  await writeFile(path.join(repo, 'a.txt'), '2\nnew line\n')
+  const blame = (await handlers['scm.blame']({ repo, path: 'a.txt' })).lines
+  assert.deepEqual(blame.map((l) => [l.text, l.summary]), [['2', 'two'], ['new line', 'Version of a.txt from a.txt']])
+  assert.match(blame[1].hash, /^0+$/)
+  assert.equal(blame[0].author, 'T')
+  await git(repo, ['checkout', '--', 'a.txt'])
+
+  // .gitignore.
+  await writeFile(path.join(repo, 'x.log'), 'x\n')
+  await writeFile(path.join(repo, '.gitignore'), 'node_modules') // no trailing newline
+  await run('ignore', { pattern: '*.log' })
+  await run('ignore', { pattern: '*.log' }) // no duplicate
+  assert.equal(await readFile(path.join(repo, '.gitignore'), 'utf8'), 'node_modules\n*.log\n')
+  assert.deepEqual((await status()).changes.map((f) => f.path), ['.gitignore'])
+  await assert.rejects(run('ignore', { pattern: 'a\nb' }), /Invalid/)
+  await assert.rejects(run('ignore', { pattern: '!keep' }), /Invalid/)
+})
+
+test('auto fetch is opt-in and picks up remote commits', async () => {
+  const root = await realpath(await mkdtemp(path.join(tmpdir(), 'scm-')))
+  const bare = path.join(root, 'remote.git')
+  const repo = path.join(root, 'ws', 'r')
+  const other = path.join(root, 'other')
+  await git(root, ['init', '-q', '--bare', '-b', 'main', bare])
+  for (const dir of [repo, other]) {
+    await git(root, ['clone', '-q', bare, dir])
+    await git(dir, ['config', 'user.email', 't@example.com'])
+    await git(dir, ['config', 'user.name', 'T'])
+  }
+  await writeFile(path.join(other, 'a.txt'), 'a\n')
+  await git(other, ['add', '.'])
+  await git(other, ['commit', '-qm', 'a'])
+  await git(other, ['push', '-q', 'origin', 'main'])
+  await git(repo, ['pull', '-q', 'origin', 'main'])
+  await git(repo, ['branch', '-q', '--set-upstream-to', 'origin/main'])
+
+  let minutes = 0
+  const handlers = {}
+  const commands = {}
+  const bar = []
+  const agentCalls = []
+  activate({
+    log() {},
+    panels: { handle: (name, fn) => { handlers[name] = fn }, post() {} },
+    commands: { register: (id, fn) => { commands[id] = fn } },
+    host: {
+      async call(method, params) {
+        if (method === 'statusBar.update') return bar.push(params)
+        if (method === 'agent.launch') return agentCalls.push(params)
+        if (method === 'workspace.readContext') return { workspaceId: 'w', displayName: 'ws', branch: '' }
+        if (method === 'workspace.list') return { workspaces: [{ id: 'w', kind: 'folder', name: 'ws', path: path.join(root, 'ws'), branch: null, hostId: null }] }
+        if (method === 'settings.get') return { settings: { autoFetchMinutes: minutes } }
+      }
+    }
+  })
+  const status = async () => (await handlers['scm.status']()).repos[0]
+  const settle = async () => {
+    for (let i = 0; i < 50 && (await handlers['scm.output']()).entries.every((e) => !e.cmd.startsWith('git fetch')); i++) await new Promise((r) => setTimeout(r, 50))
+  }
+
+  await writeFile(path.join(other, 'b.txt'), 'b\n')
+  await git(other, ['add', '.'])
+  await git(other, ['commit', '-qm', 'b'])
+  await git(other, ['push', '-q', 'origin', 'main'])
+
+  await status()
+  await new Promise((r) => setTimeout(r, 200))
+  assert.equal((await status()).behind, 0) // off by default
+  minutes = 5
+  await status()
+  await settle()
+  assert.equal((await status()).behind, 1)
+  assert.equal((await handlers['scm.output']()).entries.filter((e) => e.cmd.startsWith('git fetch')).length, 1) // once per interval
+
+  // Status bar: one repository shows its branch, changes and sync counts; unchanged text isn't resent.
+  assert.equal(bar.at(-1).text, 'main 1↓ 0↑')
+  const sent = bar.length
+  await status()
+  assert.equal(bar.length, sent)
+  await writeFile(path.join(repo, 'new.txt'), 'n\n')
+  await status()
+  assert.equal(bar.at(-1).text, 'main · 1 1↓ 0↑')
+  assert.equal(bar.at(-1).visible, true)
+  assert.match(await commands['scm.summary'](), /^r {2}main {2}1 changed, 1↓ 0↑$/)
+
+  // Commit message from an agent: launch with the file path in the prompt, then read it back once.
+  const launched = await handlers['scm.generateMessage']({ repo })
+  assert.equal(launched.agent, 'claude')
+  const call = agentCalls.at(-1)
+  assert.equal(call.workspaceId, 'w')
+  const file = /write only the message to this file and nothing else: (.+)/i.exec(call.prompt)[1]
+  assert.ok(file.startsWith(path.join(repo, '.git')))
+  assert.equal((await handlers['scm.readMessage']({ repo })).message, null)
+  await writeFile(file, 'feat: add b\n\nbody\n')
+  const { utimes } = await import('node:fs/promises')
+  await utimes(file, new Date(Date.now() - 5000), new Date(Date.now() - 5000))
+  assert.equal((await handlers['scm.readMessage']({ repo })).message, 'feat: add b\n\nbody')
+  assert.equal((await handlers['scm.readMessage']({ repo })).message, null) // removed after reading
+})

@@ -1,0 +1,1001 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Git Diff</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: var(--orca-background, Canvas);
+      --fg: var(--orca-foreground, CanvasText);
+      --chrome: var(--orca-card, var(--bg));
+      --muted: color-mix(in srgb, var(--fg) 67%, var(--bg));
+      --border: var(--orca-border, color-mix(in srgb, var(--fg) 16%, var(--bg)));
+      --hover: var(--orca-accent, color-mix(in srgb, var(--fg) 9%, var(--bg)));
+      --focus: var(--orca-ring, Highlight);
+      --mono: var(--orca-font-mono, ui-monospace, Consolas, monospace);
+      --add: light-dark(#14733b, #3fb950);
+      --remove: light-dark(#a62b37, #ff7b72);
+      --warning: light-dark(#83560e, #efc16f);
+      --add-bg: light-dark(color-mix(in srgb, var(--add) 11%, var(--bg)), #213a2b);
+      --remove-bg: light-dark(color-mix(in srgb, var(--remove) 11%, var(--bg)), #4a221d);
+      --columns-height: 30px;
+    }
+    :root.light { color-scheme: light; }
+    :root.dark { color-scheme: dark; }
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    body {
+      display: grid;
+      grid-template-rows: auto auto auto minmax(0, 1fr);
+      height: 100vh;
+      margin: 0;
+      color: var(--fg);
+      background: var(--bg);
+      font: 13px/1.4 var(--orca-font-sans, system-ui, sans-serif);
+    }
+    .toolbar {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 10px 16px;
+      padding: 11px 16px;
+      background: var(--chrome);
+      border-bottom: 1px solid var(--border);
+    }
+    .file { flex: 1 1 150px; min-width: 0; display: flex; align-items: center; gap: 10px; }
+    .file-icon { color: var(--muted); }
+    .file-name, .file-path { white-space: pre; overflow: hidden; text-overflow: ellipsis; }
+    .file-name { margin: 0; font-size: 14px; font-weight: 650; }
+    .file-path { color: var(--muted); font-size: 12px; }
+    .file-label { min-width: 0; }
+    .controls, .counts, .navigation, .layout { display: flex; align-items: center; }
+    .controls { gap: 11px; flex-wrap: wrap; }
+    .counts { gap: 8px; flex-wrap: nowrap; font: 600 12px var(--mono); }
+    .add-count { color: var(--add); }
+    .remove-count { color: var(--remove); }
+    .stage { font-size: 11px; padding: 2px 7px; border: 1px solid var(--border); border-radius: 6px; color: var(--muted); white-space: nowrap; }
+    .layout { border: 1px solid var(--border); border-radius: 6px; padding: 2px; gap: 2px; }
+    .syntax-picker {
+      display: inline-flex;
+      align-items: center;
+      padding-left: 8px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    #syntax { font: inherit; padding: 5px 3px; border: 0; color: var(--fg); background: var(--chrome); cursor: pointer; }
+    #syntax:focus-visible { outline: 2px solid var(--focus); border-radius: 4px; }
+    .navigation { gap: 1px; }
+    .hunk-position { color: var(--muted); font-variant-numeric: tabular-nums; padding: 0 2px; white-space: nowrap; }
+    svg { width: 16px; height: 16px; flex-shrink: 0; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+    button {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      min-height: 28px;
+      padding: 3px 7px;
+      border: 1px solid transparent;
+      border-radius: 5px;
+      color: inherit;
+      background: transparent;
+      font: inherit;
+      font-size: 12px;
+      white-space: nowrap;
+      cursor: pointer;
+    }
+    button:hover:not(:disabled), button[aria-pressed="true"] { background: var(--hover); }
+    button:disabled { opacity: 0.44; cursor: default; }
+    button:focus-visible, .viewer:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+    .navigation button { padding-inline: 4px; }
+    #files { gap: 0; }
+    #files button { padding-inline: 2px; }
+    #open, #expand, #collapse { border-color: var(--border); }
+    .notice { margin: 0; padding: 8px 16px; border-bottom: 1px solid var(--border); color: var(--warning); overflow-wrap: anywhere; }
+    #error { color: var(--remove); }
+    .viewer { grid-row: 4; min-height: 0; position: relative; overflow: auto; }
+    .columns, .row.split { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .columns {
+      position: sticky;
+      top: 0;
+      z-index: 1;
+      height: var(--columns-height);
+      border-bottom: 1px solid var(--border);
+      color: var(--muted);
+      background: var(--chrome);
+      font-size: 11px;
+      font-weight: 600;
+    }
+    .columns span { display: grid; align-items: center; padding: 0 16px; }
+    .columns span + span, .row.split > :last-child { border-left: 1px solid var(--border); }
+    .patch { font: 13px/1.6 var(--mono); }
+    .hunk { margin: 0; }
+    .hunk h2 {
+      margin: 0;
+      padding: 6px 16px;
+      border-block: 1px solid var(--border);
+      color: var(--muted);
+      background: color-mix(in srgb, var(--fg) 5%, var(--bg));
+      font: 12px/1.5 var(--mono);
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+    .hunk h2.continuous { height: 0; padding: 0; border: 0; overflow: hidden; }
+    .hunk h2.actionable { display: flex; align-items: center; gap: 10px; padding-block: 3px; }
+    .hunk .location { flex: 1; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+    .hunk-tools { display: flex; align-items: center; gap: 5px; font: 12px var(--orca-font-sans, system-ui, sans-serif); }
+    .hunk-tools button { min-height: 24px; color: var(--fg); }
+    .hunk-tools .discard { color: var(--remove); }
+    .hunk-tools .confirm { background: #a62b37; color: white; }
+    .hunk-tools .confirm:hover { background: #85202f; }
+    .gap {
+      display: flex;
+      align-items: center;
+      background: color-mix(in srgb, var(--focus) 6%, var(--bg));
+      border-block: 1px solid var(--border);
+      color: var(--muted);
+      font-family: var(--orca-font-sans, system-ui, sans-serif);
+    }
+    .gap button { border-radius: 0; padding-inline: 10px; min-height: 30px; }
+    .gap button:hover { background: var(--hover); color: var(--fg); }
+    .gap .reveal { flex: 1; justify-content: flex-start; }
+    .gap .arrows { min-width: 76px; display: flex; justify-content: center; border-right: 1px solid var(--border); }
+    .range:empty { background: color-mix(in srgb, var(--fg) 2%, var(--bg)); }
+    .range .retry { color: var(--remove); }
+    .line {
+      display: grid;
+      grid-template-columns: calc(var(--digits, 3) * 1ch + 16px) 2ch minmax(0, 1fr);
+      min-height: 1.6em;
+    }
+    .line.unified { grid-template-columns: repeat(2, calc(var(--digits, 3) * 1ch + 12px)) 2ch minmax(0, 1fr); }
+    .line.add { background: var(--add-bg); }
+    .line.remove { background: var(--remove-bg); }
+    .line mark { color: inherit; border-radius: 2px; }
+    .add mark { background: light-dark(#aceebb, #245b39); }
+    .remove mark { background: light-dark(#ffcecb, #77352c); }
+    .line.blank { background: color-mix(in srgb, var(--fg) 3%, var(--bg)); }
+    .line > .number { color: var(--muted); padding-right: 6px; text-align: right; user-select: none; }
+    .sign { color: var(--muted); text-align: center; user-select: none; }
+    .add .sign { color: var(--add); }
+    .remove .sign { color: var(--remove); }
+    .code { padding-right: 12px; white-space: pre-wrap; overflow-wrap: anywhere; tab-size: 4; }
+    [data-syntax="github"] {
+      --keyword: light-dark(#cf222e, #ff7b72);
+      --literal: light-dark(#0550ae, #79c0ff);
+      --string: light-dark(#0a3069, #a5d6ff);
+      --function: light-dark(#6639ba, #d2a8ff);
+      --type: light-dark(#953800, #ffa657);
+      --property: light-dark(#116329, #7ee787);
+      --comment: light-dark(#57606a, #a0a9b4);
+    }
+    [data-syntax="vscode"] {
+      --keyword: light-dark(#0000ff, #72b9f0);
+      --literal: light-dark(#098658, #b5cea8);
+      --string: light-dark(#a31515, #ce9178);
+      --function: light-dark(#795e26, #dcdcaa);
+      --type: light-dark(#267f99, #4ec9b0);
+      --property: light-dark(#0451a5, #9cdcfe);
+      --comment: light-dark(#008000, #89b96b);
+    }
+    [data-syntax="catppuccin"] {
+      --keyword: light-dark(#8839ef, #cba6f7);
+      --literal: light-dark(#b84609, #fab387);
+      --string: light-dark(#3b750b, #a6e3a1);
+      --function: light-dark(#1e66f5, #89b4fa);
+      --type: light-dark(#966209, #f9e2af);
+      --property: light-dark(#07787a, #94e2d5);
+      --comment: light-dark(#5c5f77, #a6adc8);
+    }
+    .code :is(.keyword, .operator, .atrule, .important, .doctype) { color: var(--keyword); }
+    .code :is(.boolean, .number, .constant, .symbol, .variable, .entity) { color: var(--literal); }
+    .code :is(.string, .char, .regex, .url, .attr-value) { color: var(--string); }
+    .code :is(.function, .function-variable, .method) { color: var(--function); }
+    .code :is(.class-name, .builtin, .namespace, .annotation, .decorator) { color: var(--type); }
+    .code :is(.tag, .selector, .attr-name, .property, .literal-property) { color: var(--property); }
+    .code :is(.comment, .prolog, .cdata) { color: var(--comment); }
+    [data-syntax="off"] .code .token { color: inherit; }
+    .line-note { grid-column: 1 / -1; color: var(--muted); font-size: 11px; padding-inline: 16px; }
+    .empty { max-width: 420px; margin: clamp(24px, 12vh, 96px) auto 24px; padding: 0 20px; text-align: center; }
+    .empty svg { width: 26px; height: 26px; color: var(--muted); }
+    .empty h2 { margin: 10px 0 3px; font-size: 15px; font-weight: 600; }
+    .empty p { margin: 0; color: var(--muted); overflow-wrap: anywhere; }
+    #raw { margin: 0; padding: 12px 16px; font: 12px/1.6 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+  </style>
+</head>
+<body>
+  <header class="toolbar">
+    <div class="file">
+      <div id="files" class="navigation" role="group" aria-label="Changed files" hidden>
+        <button id="prev-file" type="button" title="Previous changed file (Alt+↑)" aria-label="Previous changed file" aria-keyshortcuts="Alt+ArrowUp"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m15 18-6-6 6-6"/></svg></button>
+        <button id="next-file" type="button" title="Next changed file (Alt+↓)" aria-label="Next changed file" aria-keyshortcuts="Alt+ArrowDown"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></svg></button>
+      </div>
+      <svg aria-hidden="true" class="file-icon" viewBox="0 0 24 24"><path d="M13 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V10zM13 3v7h7M8 14h4m-2-2v4m4 2h3"/></svg>
+      <div class="file-label">
+        <h1 class="file-name" id="file-name">Git Diff</h1>
+        <div class="file-path" id="file-path" hidden></div>
+      </div>
+      <span class="stage" id="stage" hidden></span>
+    </div>
+    <div class="controls" id="controls" hidden>
+      <div class="counts" id="counts"><span class="add-count" id="adds"></span><span class="remove-count" id="removes"></span></div>
+      <div class="navigation" id="navigation" role="group" aria-label="Hunk navigation" hidden>
+        <button id="previous" type="button" aria-label="Previous hunk" title="Previous hunk (Shift+F7)" aria-keyshortcuts="Shift+F7"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m6 15 6-6 6 6"/></svg></button>
+        <span class="hunk-position" id="position" aria-live="polite"></span>
+        <button id="next" type="button" aria-label="Next hunk" title="Next hunk (F7)" aria-keyshortcuts="F7"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg></button>
+      </div>
+      <div class="layout" id="layout" role="group" aria-label="Diff layout" hidden>
+        <button id="split" type="button" aria-pressed="true">Split</button>
+        <button id="unified" type="button" aria-pressed="false">Unified</button>
+      </div>
+      <label class="syntax-picker" id="syntax-picker" hidden>Syntax
+        <select id="syntax" aria-label="Syntax highlighting" title="Syntax highlighting" disabled>
+          <option value="github">GitHub</option>
+          <option value="vscode">VS Code</option>
+          <option value="catppuccin">Catppuccin</option>
+          <option value="off">Off</option>
+        </select>
+      </label>
+      <button id="expand" type="button" hidden>Show full file</button>
+      <button id="collapse" type="button" hidden>Collapse unchanged lines</button>
+      <button id="open" type="button" title="Open source file"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 6H6a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-6M14 4h6v6m0-6-9 9"/></svg>Open source</button>
+    </div>
+  </header>
+  <p class="notice" id="warning" role="status" hidden></p>
+  <p class="notice" id="error" role="status" hidden></p>
+  <main class="viewer" id="viewer" aria-label="Git patch" tabindex="0">
+    <div class="columns" id="columns" aria-hidden="true" hidden><span>Before</span><span>After</span></div>
+    <div class="patch" id="patch" hidden></div>
+    <pre id="raw" hidden></pre>
+    <div class="empty" id="empty" role="status">
+      <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M13 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V10zM13 3v7h7M8 14h8m-8 3h5"/></svg>
+      <h2 id="empty-title">Loading diff…</h2>
+      <p id="empty-detail"></p>
+    </div>
+  </main>
+  <script src="./syntax/highlight.js"></script>
+  <script src="./word-diff.js"></script>
+  <script>
+    const fields = Object.fromEntries(Array.from(document.querySelectorAll('[id]'), (node) => [node.id, node]));
+    const { viewer, patch } = fields;
+    const statusLabel = { A: 'Added', D: 'Deleted', M: 'Modified', R: 'Renamed', C: 'Copied', T: 'Type changed', U: 'Unmerged' };
+    let preview = null;
+    let layout = 'split';
+    let hunkIndex = 0;
+    let headings = [];
+    let jumpPosition = null;
+    let gaps = [];
+    let ranges;
+    let fullView = false;
+
+    function parsePatch(text) {
+      const hunks = [];
+      const metadata = [];
+      const lines = text.split('\n');
+      if (lines.at(-1) === '') lines.pop();
+      let binary = false;
+      let added = 0;
+      let removed = 0;
+      let maxNumber = 0;
+      let hunk;
+      let oldNumber;
+      let newNumber;
+      for (const sourceLine of lines) {
+        const line = sourceLine.replace(/\r$/, '');
+        const header = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?:.*)$/.exec(line);
+        if (header) {
+          oldNumber = Number(header[1]) + (header[2] === '0' ? 1 : 0);
+          newNumber = Number(header[3]) + (header[4] === '0' ? 1 : 0);
+          hunk = { header: line, lines: [], oldStart: oldNumber, newStart: newNumber,
+            oldCount: Number(header[2] ?? 1), newCount: Number(header[4] ?? 1) };
+          hunks.push(hunk);
+          continue;
+        }
+        if (line.startsWith('diff --git ')) hunk = undefined;
+        if (!hunk) {
+          binary ||= line === 'GIT binary patch' || /^Binary files .* differ$/.test(line);
+          if (/^(?:old mode|new mode|new file mode|deleted file mode) /.test(line)) metadata.push(line);
+          continue;
+        }
+        const sign = line[0];
+        if (sign === '\\' && hunk.lines.length) hunk.lines.at(-1).noNewline = true;
+        if (sign !== ' ' && sign !== '+' && sign !== '-') continue;
+        if (sign === '+') added++;
+        if (sign === '-') removed++;
+        const oldLine = sign === '+' ? '' : oldNumber++;
+        const newLine = sign === '-' ? '' : newNumber++;
+        maxNumber = Math.max(maxNumber, oldLine || 0, newLine || 0);
+        hunk.lines.push({ sign, oldLine, newLine, code: line.slice(1) });
+      }
+      return { hunks, added, removed, metadata, binary, digits: Math.max(2, String(maxNumber).length) };
+    }
+
+    function hunkRows(lines, split) {
+      const rows = [];
+      let before = [];
+      let after = [];
+      const flush = () => {
+        for (let i = 0; i < Math.max(before.length, after.length); i++) {
+          if (before[i] && after[i] && !before[i].pair) {
+            before[i].pair = after[i].pair = { before: before[i].code, after: after[i].code };
+          }
+          if (split) rows.push([before[i], after[i]]);
+        }
+        before = [];
+        after = [];
+      };
+      for (const line of lines) {
+        if (line.sign === '-') before.push(line);
+        else if (line.sign === '+') after.push(line);
+        else {
+          if (before.length || after.length) flush();
+          if (split) rows.push([line, line]);
+        }
+      }
+      if (before.length || after.length) flush();
+      return split ? rows : lines;
+    }
+
+    function element(tag, className, text) {
+      const node = document.createElement(tag);
+      if (className) node.className = className;
+      if (text !== undefined) node.textContent = text;
+      return node;
+    }
+
+    function renderLine(line, side) {
+      if (!line) {
+        const blank = element('div', 'line blank');
+        blank.setAttribute('aria-hidden', 'true');
+        return blank;
+      }
+      const tone = line.sign === '+' ? ' add' : line.sign === '-' ? ' remove' : '';
+      const cell = element('div', `line ${side}${tone}`);
+      if (side !== 'after') cell.append(element('span', 'number', line.oldLine));
+      if (side !== 'before') cell.append(element('span', 'number', line.newLine));
+      const code = element('span', 'code', line.code);
+      if (line.pair) code.pair = line.pair;
+      cell.append(element('span', 'sign', line.sign), code);
+      if (line.noNewline) cell.append(element('span', 'line-note', 'No newline at end of file'));
+      return cell;
+    }
+
+    function setNotice(node, message) {
+      if (node.textContent === message) return;
+      node.textContent = message;
+      node.hidden = !message;
+    }
+
+    function emptyState(title, detail = '') {
+      fields['empty-title'].textContent = title;
+      fields['empty-detail'].textContent = detail;
+      fields.empty.hidden = false;
+    }
+
+    function updateNavigation(index) {
+      hunkIndex = index;
+      fields.position.textContent = `${index + 1} / ${headings.length}`;
+      fields.position.setAttribute('aria-label', `Hunk ${index + 1} of ${headings.length}`);
+      fields.previous.disabled = index <= 0;
+      fields.next.disabled = index >= headings.length - 1;
+    }
+
+    function columnHeight() {
+      return fields.columns.offsetHeight;
+    }
+
+    function syncNavigation() {
+      if (!headings.length || viewer.scrollTop === jumpPosition) return;
+      jumpPosition = null;
+      const top = viewer.scrollTop + columnHeight() + 1;
+      let low = 0;
+      let high = headings.length - 1;
+      while (low < high) {
+        const middle = Math.ceil((low + high) / 2);
+        if (headings[middle].offsetTop <= top) low = middle;
+        else high = middle - 1;
+      }
+      if (hunkIndex !== low) updateNavigation(low);
+    }
+
+    function jumpTo(index) {
+      const heading = headings[index];
+      if (!heading) return;
+      viewer.scrollTop = heading.offsetTop - columnHeight();
+      jumpPosition = viewer.scrollTop;
+      updateNavigation(index);
+    }
+
+    function hiddenRanges(parsed, lineCount) {
+      if (!Number.isInteger(lineCount) || parsed.binary || !parsed.hunks.length) return [];
+      const result = [];
+      let start = 1;
+      let oldStart = 1;
+      for (const hunk of parsed.hunks) {
+        const count = hunk.newStart - start;
+        if (count < 0 || count !== hunk.oldStart - oldStart) return [];
+        result.push({ start, oldStart, count, top: 0, bottom: 0 });
+        start = hunk.newStart + hunk.newCount;
+        oldStart = hunk.oldStart + hunk.oldCount;
+      }
+      if (lineCount + 1 < start) return [];
+      result.push({ start, oldStart, count: lineCount + 1 - start, top: 0, bottom: 0 });
+      return result;
+    }
+
+    function renderRow(row, split) {
+      if (!split) return renderLine(row, 'unified');
+      const node = element('div', 'row split');
+      node.append(renderLine(row[0], 'before'), renderLine(row[1], 'after'));
+      return node;
+    }
+
+    function highlightBlock(block) {
+      const file = preview.path;
+      const highlight = (path, selector, removedOnly = false) => {
+        const cells = Array.from(block.querySelectorAll(selector));
+        if (!cells.length) return;
+        const colors = window.diffSyntax.highlightLines(path, cells.map(cell => cell.textContent));
+        cells.forEach((cell, i) => {
+          if (!removedOnly || cell.parentElement.classList.contains('remove')) cell.replaceChildren(colors[i]);
+        });
+      };
+      if (layout === 'unified') {
+        if (block.querySelector('.remove')) highlight(preview.orig || file, '.line:not(.add) > .code', true);
+        highlight(file, '.line:not(.remove) > .code');
+      } else if (!preview.orig && !block.querySelector('.add, .remove')) {
+        highlight(file, '.before > .code');
+        for (const row of block.querySelectorAll('.row.split')) {
+          row.querySelector('.after > .code').replaceWith(row.querySelector('.before > .code').cloneNode(true));
+        }
+      } else {
+        highlight(preview.orig || file, '.before > .code');
+        highlight(file, '.after > .code');
+      }
+    }
+
+    function markWords(cell) {
+      const pair = cell.pair;
+      if (!pair || cell.querySelector('mark')) return;
+      pair.changes ??= window.wordDiff.ranges(pair.before, pair.after);
+      const spans = cell.parentElement.classList.contains('remove') ? pair.changes.before : pair.changes.after;
+      if (!spans.length) return;
+      // A changed word can cross syntax tokens. Keep each token's color and wrap only its text.
+      const walker = document.createTreeWalker(cell, NodeFilter.SHOW_TEXT);
+      let offset = 0;
+      let index = 0;
+      let node = walker.nextNode();
+      while (node && index < spans.length) {
+        const next = walker.nextNode();
+        const end = offset + node.length;
+        if (spans[index][0] < end) {
+          const fragment = document.createDocumentFragment();
+          let cursor = 0;
+          while (index < spans.length && spans[index][0] < end) {
+            const start = Math.max(0, spans[index][0] - offset);
+            if (start > cursor) fragment.append(node.data.slice(cursor, start));
+            cursor = Math.min(node.length, spans[index][1] - offset);
+            fragment.append(element('mark', '', node.data.slice(start, cursor)));
+            if (spans[index][1] > end) break;
+            index++;
+          }
+          if (cursor < node.length) fragment.append(node.data.slice(cursor));
+          node.replaceWith(fragment);
+        }
+        offset = end;
+        node = next;
+      }
+    }
+
+    const syntaxObserver = new IntersectionObserver(entries => {
+      for (const { target, isIntersecting } of entries) {
+        if (!isIntersecting || !target.isConnected || !target.childElementCount) continue;
+        syntaxObserver.unobserve(target);
+        if (patch.dataset.syntax !== 'off') {
+          highlightBlock(target);
+          target.classList.remove('uncolored');
+        }
+        for (const cell of target.querySelectorAll('.remove > .code, .add > .code')) markWords(cell);
+      }
+    }, { root: viewer, rootMargin: '160px 0px' });
+
+    function queueColors(block) {
+      block.classList.add('uncolored');
+      if (patch.dataset.syntax) syntaxObserver.observe(block);
+    }
+
+    function applyTheme(theme) {
+      fields.syntax.value = theme;
+      patch.dataset.syntax = theme;
+      for (const block of patch.querySelectorAll('.uncolored')) syntaxObserver.observe(block);
+    }
+
+    // Reserve space for offscreen blocks, then retain their measured height when they leave view.
+    function observeRanges() {
+      return new IntersectionObserver(entries => {
+        for (const { target, isIntersecting } of entries) {
+          if (!target.isConnected) continue;
+          target.inRange = isIntersecting;
+          if (isIntersecting) target.load();
+          else if (target.childElementCount) {
+            syntaxObserver.unobserve(target);
+            target.classList.remove('uncolored');
+            target.style.height = target.getBoundingClientRect().height + 'px';
+            target.replaceChildren();
+          }
+        }
+      }, { root: viewer, rootMargin: '600px 0px' });
+    }
+
+    function appendBlocks(parent, length, getRows) {
+      const split = layout === 'split';
+      for (let offset = 0; offset < length; offset += 96) {
+        const count = Math.min(96, length - offset);
+        const block = element('div', 'range');
+        block.style.height = count * 1.6 + 'em';
+        let loading = false;
+        block.load = async () => {
+          if (loading || block.childElementCount) return;
+          loading = true;
+          try {
+            const rows = await getRows(offset, count);
+            if (!block.isConnected || !block.inRange) return;
+            if (rows.length !== count) throw new Error('The requested lines changed. Refresh the diff.');
+            block.replaceChildren(...rows.map(row => renderRow(row, split)));
+            block.style.height = 'auto';
+            queueColors(block);
+          } catch (error) {
+            if (!block.isConnected || !block.inRange) return;
+            const retry = element('button', 'retry', 'Retry loading lines');
+            retry.title = error.message;
+            retry.onclick = () => { retry.remove(); block.load(); };
+            block.replaceChildren(retry);
+          } finally {
+            loading = false;
+          }
+        };
+        parent.append(block);
+        ranges.observe(block);
+      }
+    }
+
+    function appendContext(parent, gap, from, length) {
+      if (!length) return;
+      const id = requestState.id;
+      const { revision } = preview;
+      const split = layout === 'split';
+      appendBlocks(parent, length, async (offset, count) => {
+        const start = gap.start + from + offset;
+        const { lines } = await host.plugin.request('scm.context', { id, revision, start, count });
+        return lines.map((code, i) => {
+          const line = { oldLine: gap.oldStart + from + offset + i, newLine: start + i, code, sign: ' ' };
+          return split ? [line, line] : line;
+        });
+      });
+    }
+
+    function appendGap(parent, index) {
+      const gap = gaps[index];
+      if (!gap?.count) return;
+      const left = gap.count - gap.top - gap.bottom;
+      if (!left) return appendContext(parent, gap, 0, gap.count);
+      appendContext(parent, gap, 0, gap.top);
+      const bar = element('div', 'gap');
+      const arrows = element('span', 'arrows');
+      const step = Math.min(20, left);
+      function reveal(side, amount) {
+        const top = bar.getBoundingClientRect().top;
+        gap[side] += amount;
+        renderPatch();
+        const anchor = gap.bar;
+        if (anchor?.isConnected) {
+          if (side === 'bottom') viewer.scrollTop += anchor.getBoundingClientRect().top - top;
+          anchor.querySelector('.' + side)?.focus({ preventScroll: true });
+        } else {
+          viewer.focus({ preventScroll: true });
+        }
+        syncNavigation();
+      }
+      function arrow(side, direction, glyph) {
+        const button = element('button', side, glyph);
+        button.title = 'Expand ' + step + (step === 1 ? ' line ' : ' lines ') + direction;
+        button.setAttribute('aria-label', button.title);
+        button.onclick = () => reveal(side, step);
+        arrows.append(button);
+      }
+      if (index > 0) arrow('top', 'down', '↓');
+      if (index < gaps.length - 1) arrow('bottom', 'up', '↑');
+      const all = element('button', 'reveal', left.toLocaleString() + ' unchanged ' + (left === 1 ? 'line' : 'lines'));
+      all.title = 'Show all lines in this section';
+      all.onclick = () => reveal('top', left);
+      gap.bar = bar;
+      bar.append(arrows, all);
+      parent.append(bar);
+      appendContext(parent, gap, gap.count - gap.bottom, gap.bottom);
+    }
+
+    function showContext(expanded) {
+      fullView = expanded;
+      const index = hunkIndex;
+      const oldTop = headings[index]?.getBoundingClientRect().top ?? 0;
+      for (const gap of gaps) {
+        gap.top = expanded ? gap.count : 0;
+        gap.bottom = 0;
+      }
+      renderPatch();
+      if (headings[index]) {
+        const anchor = headings[index].getBoundingClientRect().top;
+        const origin = viewer.getBoundingClientRect().top + columnHeight();
+        viewer.scrollTop += anchor - (oldTop < origin - viewer.clientHeight ? origin : oldTop);
+        syncNavigation();
+      }
+      (expanded ? fields.collapse : fields.expand).focus({ preventScroll: true });
+    }
+
+    async function completePatch(current, state) {
+      let text = current.text;
+      while (text.length < current.patchLength) {
+        const page = await host.plugin.request('scm.patchPage', {
+          id: state.id, revision: current.revision, offset: text.length
+        });
+        if (requestState !== state) return null;
+        if (!page.text) throw new Error('Incomplete patch.');
+        text += page.text;
+      }
+      return { ...current, text, truncated: false };
+    }
+
+    async function expandFile() {
+      const current = preview;
+      if (current.truncated && current.patchLength) {
+        fields.expand.disabled = true;
+        fields.expand.textContent = 'Loading…';
+        try {
+          const completed = await completePatch(current, requestState);
+          if (preview !== current || !completed) return;
+          renderPreview(completed);
+        } catch (error) {
+          if (preview === current) {
+            fields.error.dataset.operation = 'expand';
+            setNotice(fields.error, 'Could not load full file. ' + error.message);
+          }
+          return;
+        } finally {
+          fields.expand.disabled = false;
+          fields.expand.textContent = 'Show full file';
+        }
+      }
+      if (fields.error.dataset.operation === 'expand') setNotice(fields.error, '');
+      showContext(true);
+    }
+
+    let applyingHunk = false;
+
+    function hunkTools(index) {
+      const selection = preview;
+      const state = requestState;
+      const tools = element('div', 'hunk-tools');
+      const stage = element('button', '', selection.staged ? 'Unstage hunk' : 'Stage hunk');
+      const discard = element('button', 'discard', 'Discard');
+      stage.disabled = discard.disabled = applyingHunk;
+      stage.onclick = () => apply(selection.staged ? 'unstage' : 'stage');
+      discard.title = 'Discard this hunk…';
+      discard.onclick = () => {
+        const cancel = element('button', '', 'Cancel');
+        const confirm = element('button', 'confirm', 'Discard hunk');
+        cancel.onclick = () => { reset(); discard.focus(); };
+        confirm.onclick = () => apply('discard');
+        tools.onkeydown = event => { if (event.key === 'Escape') cancel.click(); };
+        tools.replaceChildren('Discard these lines permanently?', confirm, cancel);
+        cancel.focus();
+      };
+      function reset() {
+        tools.onkeydown = null;
+        tools.replaceChildren(stage);
+        if (!selection.staged) tools.append(discard);
+      }
+      async function apply(action) {
+        if (applyingHunk || selection !== preview || state !== requestState || !tools.isConnected) return;
+        applyingHunk = true;
+        reset();
+        for (const button of patch.querySelectorAll('.hunk-tools button')) button.disabled = true;
+        try {
+          await host.plugin.request('scm.hunk', { id: state.id, revision: selection.revision, index, action });
+          if (selection === preview) await refresh(state, true);
+        } catch (error) {
+          if (selection === preview) {
+            fields.error.dataset.operation = 'hunk';
+            setNotice(fields.error, 'Could not ' + action + ' hunk. ' + error.message);
+          }
+        } finally {
+          applyingHunk = false;
+          for (const button of patch.querySelectorAll('.hunk-tools button')) button.disabled = false;
+        }
+      }
+      reset();
+      return tools;
+    }
+
+    function renderPatch() {
+      const parsed = preview?.parsed;
+      const hasHunks = !!parsed?.hunks.length;
+      syntaxObserver.disconnect();
+      fields['syntax-picker'].hidden = !hasHunks;
+      ranges?.disconnect();
+      ranges = observeRanges();
+      const hasHidden = gaps.some(gap => gap.top + gap.bottom < gap.count);
+      const expanded = gaps.some(gap => gap.top || gap.bottom);
+      if (expanded && !hasHidden) fullView = true;
+      fields.expand.hidden = !hasHidden && !(preview?.truncated && preview.patchLength);
+      fields.collapse.hidden = !expanded;
+      headings = [];
+      jumpPosition = null;
+      fields.navigation.hidden = !hasHunks;
+      fields.layout.hidden = !hasHunks;
+      fields.columns.hidden = !hasHunks || layout !== 'split';
+      patch.hidden = !hasHunks;
+      fields.raw.hidden = true;
+      fields.raw.textContent = '';
+      fields.split.setAttribute('aria-pressed', String(layout === 'split'));
+      fields.unified.setAttribute('aria-pressed', String(layout === 'unified'));
+
+      if (!hasHunks) {
+        patch.replaceChildren();
+        hunkIndex = 0;
+        if (!preview) return;
+        if (parsed.binary) emptyState('Binary file changed', 'Git has no line-by-line preview for this file.');
+        else if (preview.orig) emptyState('No text changes', 'The file path changed.');
+        else if (parsed.metadata.length) emptyState('No text changes', parsed.metadata.join(' · '));
+        else if (preview.truncated) emptyState('Preview truncated', 'No text hunks fit in the preview.');
+        else if (preview.text.trim()) {
+          fields.empty.hidden = true;
+          fields.raw.textContent = preview.text;
+          fields.raw.hidden = false;
+        } else emptyState('No diff to show', 'This file has no changes in the selected Git section.');
+        return;
+      }
+
+      fields.empty.hidden = true;
+      const last = gaps.at(-1);
+      patch.style.setProperty('--digits', Math.max(parsed.digits, String(preview.lineCount ?? 0).length,
+        last ? String(last.oldStart + last.count - 1).length : 0));
+      const fragment = document.createDocumentFragment();
+      const split = layout === 'split';
+      for (const [index, hunk] of parsed.hunks.entries()) {
+        appendGap(fragment, index);
+        const section = element('section', 'hunk');
+        const heading = element('h2', expanded && !hasHidden ? 'continuous' : '', hunk.header);
+        if (preview.canEditHunks && !preview.commit && !preview.truncated) {
+          heading.className = 'actionable';
+          const location = element('span', 'location', hunk.header);
+          location.title = hunk.header;
+          heading.replaceChildren(location, hunkTools(index));
+        }
+        headings.push(heading);
+        section.append(heading);
+        const rows = hunkRows(hunk.lines, split);
+        if (rows.length > 128) {
+          appendBlocks(section, rows.length, (start, count) => rows.slice(start, start + count));
+        } else {
+          for (const row of rows) section.append(renderRow(row, split));
+          queueColors(section);
+        }
+        fragment.append(section);
+      }
+      appendGap(fragment, parsed.hunks.length);
+      patch.replaceChildren(fragment);
+      updateNavigation(0);
+    }
+
+    function sameFile(next) {
+      return preview?.repo === next.repo && preview.path === next.path && preview.staged === next.staged
+        && preview.commit === next.commit;
+    }
+
+    function renderPreview(next) {
+      const top = sameFile(next) ? viewer.scrollTop : 0;
+      if (!sameFile(next)) fullView = false;
+      if (fields.error.dataset.operation !== 'settings') setNotice(fields.error, '');
+      preview = { ...next, parsed: parsePatch(next.text) };
+      gaps = next.truncated ? [] : hiddenRanges(preview.parsed, next.lineCount);
+      if (fullView) for (const gap of gaps) gap.top = gap.count;
+      const path = next.path.split('/');
+      fields['file-name'].textContent = path.pop();
+      const directory = path.join('/');
+      const caption = next.orig ? `${next.orig} → ${next.path}` : directory;
+      fields['file-path'].textContent = caption;
+      fields['file-path'].title = caption;
+      fields['file-path'].hidden = !caption;
+      fields['file-name'].title = next.path;
+      fields.stage.textContent = next.commit ? next.commit.slice(0, 8)
+        : next.untracked ? 'Untracked' : next.staged ? 'Staged' : 'Unstaged';
+      fields.stage.title = next.commit ? 'Commit ' + next.commit : statusLabel[next.status] ?? next.status ?? '';
+      fields.stage.hidden = false;
+      fields.files.hidden = !!next.commit;
+      fields.open.hidden = !!next.commit;
+      fields.open.disabled = next.status === 'D';
+      fields.open.title = fields.open.disabled ? 'The source file was deleted' : 'Open source file';
+      fields.controls.hidden = false;
+      fields.adds.textContent = `+${preview.parsed.added}`;
+      fields.removes.textContent = `−${preview.parsed.removed}`;
+      fields.counts.setAttribute('aria-label', `${preview.parsed.added} added, ${preview.parsed.removed} removed`);
+      setNotice(fields.warning, next.truncated ? 'Large diff. Counts reflect the lines shown in this preview.' : '');
+      renderPatch();
+      fields.counts.hidden = preview.parsed.binary || !fields.raw.hidden;
+      viewer.scrollTop = top;
+      syncNavigation();
+    }
+
+    function setLayout(next) {
+      if (next === layout || !headings.length) return;
+      const index = hunkIndex;
+      const offset = viewer.scrollTop - headings[index].offsetTop + columnHeight();
+      layout = next;
+      renderPatch();
+      viewer.scrollTop = headings[index].offsetTop - columnHeight() + offset;
+      syncNavigation();
+    }
+
+    const host = window.orca;
+    let requestState = null;
+
+    function settingsError(error) {
+      fields.error.dataset.operation = 'settings';
+      setNotice(fields.error, 'Could not update syntax highlighting. ' + error.message);
+    }
+
+    async function readTheme() {
+      try {
+        applyTheme(await host.settings.get('syntaxTheme'));
+        if (fields.error.dataset.operation === 'settings') setNotice(fields.error, '');
+        fields.syntax.disabled = false;
+      } catch (error) {
+        settingsError(error);
+      }
+    }
+
+    fields.syntax.addEventListener('change', async () => {
+      const theme = fields.syntax.value;
+      const previous = patch.dataset.syntax;
+      fields.syntax.disabled = true;
+      applyTheme(theme);
+      try {
+        await host.settings.set('syntaxTheme', theme);
+        if (fields.error.dataset.operation === 'settings') setNotice(fields.error, '');
+      } catch (error) {
+        applyTheme(previous);
+        settingsError(error);
+      } finally {
+        fields.syntax.disabled = false;
+      }
+    });
+
+    async function refresh(state, queue = false) {
+      if (!state || document.hidden) return;
+      if (state.inFlight) {
+        state.refreshQueued ||= queue;
+        return;
+      }
+      state.inFlight = true;
+      try {
+        const params = preview ? { id: state.id, revision: preview.revision } : { id: state.id };
+        const result = await host.plugin.request('scm.preview', params);
+        if (state !== requestState) return;
+        if (!result.unchanged) {
+          const next = fullView && sameFile(result) && result.truncated && result.patchLength
+            ? await completePatch(result, state) : result;
+          if (next && state === requestState) renderPreview(next);
+        }
+        if (fields.error.dataset.operation === 'refresh') setNotice(fields.error, '');
+      } catch (error) {
+        if (state !== requestState) return;
+        if (preview) {
+          fields.error.dataset.operation = 'refresh';
+          setNotice(fields.error, `Could not refresh diff. ${error.message}`);
+        } else emptyState('Could not load diff', error.message);
+      } finally {
+        state.inFlight = false;
+        if (state === requestState && state.refreshQueued) {
+          state.refreshQueued = false;
+          void refresh(state);
+        }
+      }
+    }
+
+    function readDocument(doc) {
+      let id;
+      try {
+        if (doc.content.kind === 'text') id = JSON.parse(doc.content.text)?.id;
+      } catch {
+        // An invalid document is reported below.
+      }
+      if (id && id === requestState?.id) return;
+      requestState = null;
+      preview = null;
+      gaps = [];
+      fields['file-name'].textContent = 'Git Diff';
+      fields['file-name'].title = '';
+      fields['file-path'].hidden = true;
+      fields.stage.hidden = true;
+      fields.files.hidden = true;
+      fields.controls.hidden = true;
+      setNotice(fields.error, '');
+      setNotice(fields.warning, '');
+      renderPatch();
+      viewer.scrollTop = 0;
+      if (typeof id !== 'string' || !id) {
+        emptyState('Could not load diff', 'This preview document has no Git change to display.');
+        return;
+      }
+      emptyState('Loading diff…');
+      requestState = { id, inFlight: false, refreshQueued: false };
+      void refresh(requestState);
+    }
+
+    async function navigateFile(direction) {
+      const selection = preview;
+      if (!selection || selection.commit || applyingHunk) return;
+      try {
+        await host.plugin.request('scm.navigate', { id: requestState.id, revision: selection.revision, direction });
+      } catch (error) {
+        if (selection === preview) {
+          fields.error.dataset.operation = 'navigate';
+          setNotice(fields.error, 'Could not switch files. ' + error.message);
+        }
+      }
+    }
+
+    document.addEventListener('keydown', event => {
+      if (event.defaultPrevented || event.isComposing || event.ctrlKey || event.metaKey ||
+          event.target.closest?.('input, textarea, select, [contenteditable="true"]')) return;
+      if (!event.altKey && event.key === 'F7' && headings.length) {
+        event.preventDefault();
+        jumpTo((hunkIndex + (event.shiftKey ? -1 : 1) + headings.length) % headings.length);
+      } else if (!event.shiftKey && event.altKey && preview && !preview.commit &&
+                 (event.key === 'ArrowUp' || event.key === 'ArrowDown')) {
+        event.preventDefault();
+        if (!event.repeat) void navigateFile(event.key === 'ArrowUp' ? -1 : 1);
+      }
+    });
+    fields['prev-file'].addEventListener('click', () => navigateFile(-1));
+    fields['next-file'].addEventListener('click', () => navigateFile(1));
+    viewer.addEventListener('scroll', syncNavigation, { passive: true });
+    fields.previous.addEventListener('click', () => jumpTo(hunkIndex - 1));
+    fields.next.addEventListener('click', () => jumpTo(hunkIndex + 1));
+    fields.split.addEventListener('click', () => setLayout('split'));
+    fields.unified.addEventListener('click', () => setLayout('unified'));
+    fields.expand.addEventListener('click', expandFile);
+    fields.collapse.addEventListener('click', () => showContext(false));
+    fields.open.addEventListener('click', async () => {
+      if (!preview) return;
+      const state = requestState;
+      try {
+        const { repo, path } = preview;
+        await host.plugin.request('scm.open', { repo, path });
+        if (state === requestState && fields.error.dataset.operation === 'open') setNotice(fields.error, '');
+      } catch (error) {
+        if (state === requestState) {
+          fields.error.dataset.operation = 'open';
+          setNotice(fields.error, `Could not open source. ${error.message}`);
+        }
+      }
+    });
+
+    if (host?.document) {
+      host.settings.onDidChange(({ key }) => { if (key === 'syntaxTheme') void readTheme(); });
+      void readTheme();
+      host.document.onDidChange(readDocument);
+      host.plugin.on('scm.changed', ({ id }) => {
+        if (id === requestState?.id) void refresh(requestState, true);
+      });
+      document.addEventListener('visibilitychange', () => void refresh(requestState, true));
+      const timer = setInterval(() => {
+        if (!preview?.commit) void refresh(requestState);
+      }, 3500);
+      window.addEventListener('pagehide', () => clearInterval(timer), { once: true });
+    } else emptyState('Git Diff', 'Open a change from Source Control to preview its diff.');
+  </script>
+</body>
+</html>

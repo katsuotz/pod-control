@@ -1,0 +1,166 @@
+{
+  "manifestVersion": 2,
+  "execution": "trusted-worker",
+  "id": "workspace-changes",
+  "name": "Workspace Changes",
+  "version": "0.3.0",
+  "description": "Review Git changes across repositories in one folder. Click a file to preview its diff in the main editor or double-click to keep a separate tab.",
+  "license": "MIT",
+  "engines": {
+    "orca": ">=1.4.274"
+  },
+  "pluginApi": 1,
+  "main": "worker/main.mjs",
+  "contributes": {
+    "panels": [
+      {
+        "id": "scm",
+        "title": "Workspace Changes",
+        "icon": {
+          "path": "M3 4h18v16H3z M12 4v16 M5.5 12h4 M14.5 12h4 M16.5 10v4"
+        },
+        "entry": "panel/index.html"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "scm",
+        "text": "Git",
+        "icon": "branch",
+        "tooltip": "Workspace Changes",
+        "command": "scm.summary"
+      }
+    ],
+    "commands": [
+      {
+        "id": "scm.summary",
+        "title": "Workspace Changes: Show repository summary"
+      }
+    ],
+    "settings": [
+      {
+        "key": "fileView",
+        "title": "Changed file layout",
+        "description": "Show changed files in a flat list or group them by folder.",
+        "type": "string",
+        "enum": ["list", "tree"],
+        "enumLabels": ["List", "Tree"],
+        "default": "list"
+      },
+      {
+        "key": "syntaxTheme",
+        "title": "Diff syntax highlighting",
+        "description": "Choose code colors in split and unified diffs. Change backgrounds stay red and green.",
+        "type": "string",
+        "enum": ["github", "vscode", "catppuccin", "off"],
+        "enumLabels": ["GitHub", "VS Code", "Catppuccin", "Off"],
+        "default": "github"
+      },
+      {
+        "key": "scanDepth",
+        "title": "Repository scan depth",
+        "description": "How many folder levels below the opened folder to look for Git repositories (0-8). node_modules, build folders and hidden folders are skipped.",
+        "type": "number",
+        "default": 3
+      },
+      {
+        "key": "autoFetchMinutes",
+        "title": "Auto fetch (minutes)",
+        "description": "Fetch every repository that has a remote this often while the panel is open, so incoming commits show up. 0 turns it off.",
+        "type": "number",
+        "default": 0
+      },
+      {
+        "key": "commitAgent",
+        "title": "Agent for commit messages",
+        "description": "The agent that writes a commit message when you choose Generate Commit Message. It opens in a new terminal of this workspace.",
+        "type": "string",
+        "enum": [
+          "claude",
+          "codex",
+          "gemini",
+          "opencode",
+          "cursor",
+          "copilot",
+          "droid",
+          "kiro",
+          "qwen-code",
+          "kimi",
+          "pi",
+          "grok",
+          "devin",
+          "hermes",
+          "antigravity",
+          "codebuddy",
+          "qoder",
+          "qoder-cn",
+          "opencode2",
+          "mimo-code",
+          "omp",
+          "prime-agent",
+          "muse",
+          "zcode",
+          "dsh",
+          "jcode"
+        ],
+        "enumLabels": [
+          "Claude Code",
+          "Codex",
+          "Gemini CLI",
+          "OpenCode",
+          "Cursor CLI",
+          "GitHub Copilot CLI",
+          "Droid",
+          "Kiro",
+          "Qwen Code",
+          "Kimi",
+          "Pi",
+          "Grok",
+          "Devin",
+          "Hermes Agent",
+          "Antigravity",
+          "CodeBuddy",
+          "Qoder",
+          "Qoder (CN)",
+          "OpenCode 2",
+          "MiMo Code",
+          "oh-my-pi",
+          "Prime Agent",
+          "Muse",
+          "ZCode",
+          "dsh",
+          "jcode"
+        ],
+        "default": "claude"
+      }
+    ],
+    "customEditors": [
+      {
+        "id": "diff",
+        "title": "Workspace Diff",
+        "extensions": [
+          ".orcadiff"
+        ],
+        "entry": "editor/index.html",
+        "priority": "default"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "workspace:write"
+    },
+    {
+      "kind": "agent:read"
+    },
+    {
+      "kind": "agent:launch"
+    },
+    {
+      "kind": "settings:own"
+    }
+  ]
+}

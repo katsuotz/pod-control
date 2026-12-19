@@ -8,6 +8,7 @@ import { promisify } from 'node:util'
 import { access, appendFile, constants, lstat, mkdir, open, readFile, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import { createHash, randomUUID } from 'node:crypto'
 import path from 'node:path'
+import { registerCommitTools } from './commit-tools.mjs'
 
 const SKIP_DIRS = new Set([
   'node_modules', 'vendor', 'dist', 'build', 'out', 'target', 'Pods', 'venv',
@@ -619,8 +620,11 @@ export default function activate(orca, showDiff = showDiffTab) {
   async function checkCommit(repo, hash) {
     if (typeof hash !== 'string' || !/^[0-9a-f]{4,64}$/i.test(hash)) throw fail('invalid_params', 'Invalid commit.')
     const r = await git(repo, ['rev-parse', '--verify', '--quiet', `${hash}^{commit}`])
-    if (r.code !== 0) throw fail('invalid_params', `Commit ${hash} doesn't exist. Press Refresh.`)
-    return r.stdout.trim()
+    const commit = r.stdout.trim()
+    if (r.code !== 0 || !commit.startsWith(hash.toLowerCase())) {
+      throw fail('invalid_params', `Commit ${hash} doesn't exist. Press Refresh.`)
+    }
+    return commit
   }
   async function remotesOf(repo) {
     return (await git(repo, ['remote'])).stdout.split('\n').filter(Boolean)
@@ -747,18 +751,10 @@ export default function activate(orca, showDiff = showDiffTab) {
       // A remote branch gets a local tracking branch; a tag is checked out detached.
       return run(kind === 'heads' ? ['switch', branch] : kind === 'remotes' ? ['switch', '--track', branch] : ['switch', '--detach', branch])
     },
-    createBranch: async ({ branch, base }, run, repo) => {
+    createBranch: async ({ branch, base, hash }, run, repo) => {
       await checkNewBranch(repo, branch)
-      // The base is a branch or tag, or else a commit hash.
-      let from = base
-      if (base != null) {
-        try {
-          await checkRef(repo, base, ['heads', 'remotes', 'tags'])
-        } catch (e) {
-          if (!/^[0-9a-f]{4,64}$/i.test(base)) throw e
-          from = await checkCommit(repo, base)
-        }
-      }
+      const from = hash != null ? await checkCommit(repo, hash) : base
+      if (base != null) await checkRef(repo, base, ['heads', 'remotes', 'tags'])
       return run(['switch', '-c', branch, ...(from != null ? [from] : [])])
     },
     renameBranch: async ({ branch }, run, repo) => run(['branch', '-m', await checkNewBranch(repo, branch)]),
@@ -785,9 +781,14 @@ export default function activate(orca, showDiff = showDiffTab) {
     revertAbort: (p, run) => run(['revert', '--abort']),
     checkoutCommit: async ({ hash }, run, repo) => run(['switch', '--detach', await checkCommit(repo, hash)]),
     // Soft keeps the undone commits' changes staged, mixed keeps them unstaged. No hard reset.
-    resetTo: async ({ hash, mode }, run, repo) => {
+    resetTo: async ({ hash, mode, branch }, run, repo) => {
       if (mode !== 'soft' && mode !== 'mixed') throw fail('invalid_params', 'Reset mode must be soft or mixed.')
-      return run(['reset', '-q', `--${mode}`, await checkCommit(repo, hash)])
+      const commit = await checkCommit(repo, hash)
+      const head = await git(repo, ['symbolic-ref', '--quiet', 'HEAD'])
+      if (!branch || head.code !== 0 || head.stdout.trim() !== `refs/heads/${branch}`) {
+        throw fail('unavailable', 'The checked-out branch changed. Refresh and select the commit again.')
+      }
+      return run(['reset', '-q', `--${mode}`, commit])
     },
     rebase: async ({ branch }, run, repo) => {
       await checkRef(repo, branch, ['heads', 'remotes', 'tags'])
@@ -818,10 +819,11 @@ export default function activate(orca, showDiff = showDiffTab) {
     stashClear: (p, run) => run(['stash', 'clear']),
 
     // Tags
-    createTag: async ({ name, message: m }, run, repo) => {
+    createTag: async ({ name, message: m, hash }, run, repo) => {
       await checkNewTag(repo, name)
       const msg = message(m, 5000)
-      return run(msg ? ['tag', '-a', name, '-m', msg] : ['tag', name])
+      const commit = hash == null ? null : await checkCommit(repo, hash)
+      return run(['tag', ...(msg ? ['-a', '-m', msg] : []), '--', name, ...(commit ? [commit] : [])])
     },
     deleteTag: async ({ name }, run, repo) => {
       await checkRef(repo, name, ['tags'])
@@ -844,7 +846,7 @@ export default function activate(orca, showDiff = showDiffTab) {
     }
   }
 
-  async function diffDocument(dir, repo, file, staged, pinned, commit) {
+  async function diffDocument(dir, repo, file, staged, pinned, commit, base) {
     const folder = path.join(dir, '.orca-workspace-changes')
     await ensurePreviewFolder(folder)
     if (knownRepos.has(dir)) {
@@ -853,7 +855,7 @@ export default function activate(orca, showDiff = showDiffTab) {
     }
     // Orca uses the document basename as the tab title and its full path as the tab identity.
     const identity = [dir, repo, file]
-    if (pinned) identity.push(commit ?? staged)
+    if (pinned) identity.push(commit ?? staged, ...(base ? [base] : []))
     const id = hash(JSON.stringify(identity))
     const tabFolder = path.join(folder, id.slice(0, 16))
     await ensurePreviewFolder(tabFolder)
@@ -898,7 +900,7 @@ export default function activate(orca, showDiff = showDiffTab) {
     return request
   })
 
-  async function openDiff({ repo, path: file, staged = false, pinned = false, orig, hash: commitHash } = {}) {
+  async function openDiff({ repo, path: file, staged = false, pinned = false, orig, hash: commitHash, base: baseHash } = {}) {
     checkRepo(repo)
     checkPaths(repo, orig == null ? [file] : [file, orig])
     const dir = root
@@ -906,18 +908,24 @@ export default function activate(orca, showDiff = showDiffTab) {
     if (!current || (repo !== dir && !safeRelPath(dir, path.relative(dir, repo)))) {
       throw fail('unavailable', 'Open the folder containing this repository.')
     }
-    const commit = commitHash == null ? null : await checkCommit(repo, commitHash)
+    if (baseHash != null && commitHash == null) throw fail('invalid_params', 'Select a commit to compare.')
+    const [commit, base] = await Promise.all([
+      commitHash == null ? null : checkCommit(repo, commitHash),
+      baseHash == null ? null : checkCommit(repo, baseHash)
+    ])
     let selection
     if (commit) {
-      const change = await commitChange(repo, commit, file, orig)
-      if (!change) throw fail('unavailable', 'This file does not change in the selected commit.')
+      const change = await commitChange(repo, commit, file, orig, base)
+      if (!change) throw fail('unavailable', base
+        ? 'This file does not change between the selected commits.'
+        : 'This file does not change in the selected commit.')
       selection = { repo, file, commit, change }
     } else {
       const initial = await currentChange(repo, file, staged, orig)
       if (!initial.entry) throw fail('unavailable', 'This change is no longer available. Refresh the changes list.')
       selection = { repo, file, staged: !!staged, orig: initial.entry.orig, initial }
     }
-    const { id, target } = await diffDocument(dir, repo, file, !!staged, pinned, commit)
+    const { id, target } = await diffDocument(dir, repo, file, !!staged, pinned, commit, base)
     if (current !== workspaceId || dir !== root) throw fail('unavailable', 'Workspace changed. Select the file again.')
     dropPreview(id)
     previews.set(id, { ...selection, workspaceId: current, token: randomUUID() })
@@ -1004,7 +1012,8 @@ export default function activate(orca, showDiff = showDiffTab) {
   async function refreshPreview(id, selection, { verify = false } = {}) {
     const initial = verify ? undefined : selection.initial
     selection.initial = undefined
-    const source = selection.commit ? { change: selection.change, available: true, reusable: true, key: selection.commit }
+    const source = selection.commit ? { change: selection.change, available: true, reusable: true,
+      key: JSON.stringify([selection.change.base, selection.commit]) }
       : await previewSource(selection, initial)
     if (selectedPreview(id) !== selection) throw fail('unavailable', 'The selected file changed. Refresh the diff.')
     const existing = previewCache.get(id)
@@ -1251,12 +1260,13 @@ export default function activate(orca, showDiff = showDiffTab) {
     return stdout
   }
 
-  function commitFiles(repo, commit) {
-    const key = JSON.stringify([repo, commit])
+  function commitFiles(repo, commit, base = null) {
+    const key = JSON.stringify([repo, commit, base])
     if (commitFileLists.has(key)) return commitFileLists.get(key)
     if (commitFileLists.size >= 8) commitFileLists.delete(commitFileLists.keys().next().value)
-    const result = readCommitTree(repo, commit, ['--name-status', '-z', commit], MAX_PREVIEW_SIZE + 1).then(stdout => {
-      if (stdout.length > MAX_PREVIEW_SIZE) throw fail('unavailable', 'This commit has too many changed files to list.')
+    const trees = base ? [base, commit] : [commit]
+    const result = readCommitTree(repo, commit, ['--name-status', '-z', ...trees, '--'], MAX_PREVIEW_SIZE + 1).then(stdout => {
+      if (stdout.length > MAX_PREVIEW_SIZE) throw fail('unavailable', 'There are too many changed files to list.')
       return parseNameStatus(stdout)
     }).catch(error => {
       if (commitFileLists.get(key) === result) commitFileLists.delete(key)
@@ -1266,16 +1276,77 @@ export default function activate(orca, showDiff = showDiffTab) {
     return result
   }
 
-  async function commitChange(repo, commit, file, orig) {
-    const change = (await commitFiles(repo, commit)).find(entry => entry.path === file)
+  async function commitChange(repo, commit, file, orig, base) {
+    const change = (await commitFiles(repo, commit, base)).find(entry => entry.path === file)
     if (!change || (orig != null && orig !== change.orig)) return null
     if (change.orig) checkPaths(repo, [change.orig])
-    return { repo, ...change, commit }
+    return { repo, ...change, commit, ...(base ? { base } : {}) }
   }
 
-  function commitDiff({ repo, commit, path: file, orig }, maxOutput) {
-    return readCommitTree(repo, commit, ['-p', commit, '--', ...(orig ? [orig, file] : [file])], maxOutput)
+  function commitDiff({ repo, commit, base, path: file, orig }, maxOutput) {
+    const trees = base ? [base, commit] : [commit]
+    return readCommitTree(repo, commit, ['-p', ...trees, '--', ...(orig ? [orig, file] : [file])], maxOutput)
   }
+
+  async function resolveCommitRef(repo, ref) {
+    const result = await git(repo, ['rev-parse', '--verify', '--quiet', '--end-of-options', `${ref}^{commit}`])
+    if (result.code !== 0) throw fail('invalid_params', `"${ref}" does not point to a commit.`)
+    return result.stdout.trim()
+  }
+
+  async function comparisonRef(repo, ref) {
+    if (!plainName(ref)) throw fail('invalid_params', 'Enter a branch, tag, or commit ID to compare.')
+    if (ref === 'HEAD') return resolveCommitRef(repo, ref)
+    if (/^[0-9a-f]{4,64}$/i.test(ref)) return checkCommit(repo, ref)
+    const qualified = /^refs\/(heads|remotes|tags)\/(.+)$/.exec(ref)
+    if (qualified) {
+      await checkRef(repo, qualified[2], [qualified[1]])
+      return resolveCommitRef(repo, ref)
+    }
+    const kind = await checkRef(repo, ref, ['heads', 'remotes', 'tags'])
+    return resolveCommitRef(repo, `refs/${kind}/${ref}`)
+  }
+
+  orca.panels.handle('scm.compare', async ({ repo, hash, mode, ref } = {}) => {
+    checkRepo(repo)
+    if (!['remote', 'mergeBase', 'ref'].includes(mode)) throw fail('invalid_params', 'Unknown commit comparison mode.')
+    const commit = await checkCommit(repo, hash)
+    let base
+    let baseLabel
+    if (mode === 'ref') {
+      base = await comparisonRef(repo, ref)
+      baseLabel = ref
+    } else {
+      const upstream = await git(repo, ['rev-parse', '--symbolic-full-name', '@{upstream}'])
+      if (upstream.code !== 0) throw fail('unavailable', 'The current branch has no available upstream.')
+      const upstreamRef = upstream.stdout.trim()
+      base = await resolveCommitRef(repo, upstreamRef)
+      baseLabel = upstreamRef.replace(/^refs\/(?:heads|remotes)\//, '')
+      if (mode === 'mergeBase') {
+        const common = await git(repo, ['merge-base', commit, base])
+        if (common.code !== 0) throw fail('unavailable', common.stderr.trim() || 'No merge base exists with the current upstream.')
+        base = common.stdout.trim()
+        baseLabel = `Merge base with ${baseLabel}`
+      }
+    }
+    return { base, hash: commit, baseLabel, files: await commitFiles(repo, commit, base) }
+  })
+
+  async function readCommitMeta(repo, commit) {
+    const { code, stdout, stderr } = await git(repo, ['show', '-s', '--no-show-signature', '--no-notes',
+      '--format=format:%an%x00%ae%x00%ad%x00%B', '--date=format:%Y-%m-%d %H:%M', commit, '--'],
+    { maxOutput: MAX_PREVIEW_SIZE + 1 })
+    if (code !== 0) throw fail('action_failed', stderr.trim() || 'Could not read the selected commit.')
+    if (stdout.length > MAX_PREVIEW_SIZE) throw fail('unavailable', 'The commit message is too large to read.')
+    const [author, email, date, ...body] = stdout.split('\0')
+    return { hash: commit, author, email, date, message: body.join('\0') }
+  }
+
+  orca.panels.handle('scm.commitMeta', async ({ repo, hash } = {}) => {
+    checkRepo(repo)
+    const { hash: full, message } = await readCommitMeta(repo, await checkCommit(repo, hash))
+    return { hash: full, message }
+  })
 
   // One commit: its message and changed files, or with `path` that file's diff in it (against the
   // first parent, so merges show what they brought in).
@@ -1289,11 +1360,10 @@ export default function activate(orca, showDiff = showDiffTab) {
       return { text: stdout.length > MAX_DIFF ? patchPage(stdout, 0) + '\n… (diff truncated)' : stdout }
     }
     const [meta, files] = await Promise.all([
-      git(repo, ['show', '-s', `--format=%H${SEP}%an${SEP}%ae${SEP}%ad${SEP}%B`, '--date=format:%Y-%m-%d %H:%M', full]),
+      readCommitMeta(repo, full),
       commitFiles(repo, full)
     ])
-    const [, author, email, date, body] = meta.stdout.split(SEP)
-    return { hash: full, author, email, date, message: (body || '').trim(), files }
+    return { ...meta, message: meta.message.trim(), files }
   })
 
   // Who last changed each line of the file as it is on disk (uncommitted lines have an all-zero hash).
@@ -1364,6 +1434,8 @@ export default function activate(orca, showDiff = showDiffTab) {
       invalidate()
     }
   })
+
+  registerCommitTools({ orca, git, fail, checkRepo, checkCommit, readSettings, getWorkspaceId: () => workspaceId })
 
   return { dispose: () => clearInterval(barTimer) }
 }

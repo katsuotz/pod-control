@@ -72,8 +72,8 @@
       },
       {
         "key": "commitAgent",
-        "title": "Agent for commit messages",
-        "description": "The agent that writes a commit message when you choose Generate Commit Message. It opens in a new terminal of this workspace.",
+        "title": "Agent for Git actions",
+        "description": "Used to generate commit messages, explain commits, and start new chats from commit history.",
         "type": "string",
         "enum": [
           "claude",

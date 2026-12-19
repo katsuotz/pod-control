@@ -850,23 +850,29 @@
         const pick = await quickPick({ title: `Checkout to (${rel(repo.path)})`, placeholder: 'Select a ref to checkout', items, branchRepo: repo })
         if (!pick) return
         if (pick.create) return createBranch(repo)
-        if (pick.from) return createBranch(repo, true)
+        if (pick.from) return createBranch(repo, { pickBase: true })
         const current = repo.branches.local.find((b) => b.current)
         if (current && current.name === pick.ref) return
         // A remote branch whose local twin exists: switch to the local one.
         const local = repo.branches.remote.some((r) => r.name === pick.ref) && repo.branches.local.find((b) => b.name === remoteShort(pick.ref))
         run(repo, 'switch', { branch: local ? local.name : pick.ref })
       }
-      // `from`: true to pick a ref, or a ref/commit to branch from.
-      async function createBranch(repo, from) {
-        let base = typeof from === 'string' ? from : undefined
-        if (from === true) {
-          base = await quickPick({ title: 'Create branch from', placeholder: 'Select a ref to create the branch from', items: await refItems(repo, { tags: true }) })
+      async function createBranch(repo, { pickBase, hash, currentRepo = () => repo } = {}) {
+        let base
+        if (pickBase) {
+          base = await quickPick({ title: 'Create branch from', placeholder: 'Select a ref to create the branch from', items: await refItems(repo, { tags: true }), branchRepo: repo })
           if (base == null) return
         }
-        const name = await ask('Branch name', { placeholder: 'Please provide a new branch name', required: true, hint: from ? `From ${base}` : `From ${repo.branch || 'HEAD'}` })
-        if (!name) return
-        run(repo, 'createBranch', { branch: branchName(name), ...(base ? { base } : {}) })
+        const name = await ask('Branch name', { placeholder: 'Please provide a new branch name', required: true, hint: `From ${hash || base || repo.branch || 'HEAD'}`, branchRepo: hash ? null : repo })
+        const current = currentRepo()
+        if (name && current) run(current, 'createBranch', { branch: branchName(name), base, hash })
+      }
+      async function createTag(repo, hash, currentRepo = () => repo) {
+        const name = await ask('Create tag', { placeholder: 'Tag name', required: true, hint: `On ${hash || repo.branch || repo.oid || 'HEAD'}` })
+        if (!name || !currentRepo()) return
+        const message = await ask('Tag message', { placeholder: 'Message for an annotated tag (leave empty for a lightweight tag)' })
+        const current = currentRepo()
+        if (message != null && current) run(current, 'createTag', { name: branchName(name), message, ...(hash ? { hash } : {}) })
       }
       async function deleteBranch(repo) {
         const name = await quickPick({ title: 'Delete branch', placeholder: 'Select a branch to delete', items: await refItems(repo, { remote: false, skipCurrent: true }) })
@@ -980,7 +986,7 @@
             { label: 'Rebase Branch…', run: () => pickAndRun(repo, 'rebase', `Rebase ${repo.branch || 'HEAD'} onto`, 'Select a branch to rebase onto', { skipCurrent: true }) },
             '-',
             { label: 'Create Branch…', run: () => createBranch(repo) },
-            { label: 'Create Branch From…', run: () => createBranch(repo, true) },
+            { label: 'Create Branch From…', run: () => createBranch(repo, { pickBase: true }) },
             '-',
             { label: 'Rename Branch…', run: async () => { const n = await ask('Rename branch', { value: repo.branch || '', required: true }); if (n && n !== repo.branch) run(repo, 'renameBranch', { branch: branchName(n) }) }, disabled: !onBranch },
             { label: 'Delete Branch…', run: () => deleteBranch(repo) },
@@ -1012,12 +1018,7 @@
             { label: 'Drop All Stashes…', run: sure(`Drop all ${repo.stashes.length} stashes? This can't be undone.`, r('stashClear')), disabled: !repo.stashes.length }
           ] },
           { label: 'Tags', sub: [
-            { label: 'Create Tag…', run: async () => {
-              const name = await ask('Create tag', { placeholder: 'Tag name', required: true, hint: `On ${repo.branch || repo.oid || 'HEAD'}` })
-              if (!name) return
-              const message = await ask('Tag message', { placeholder: 'Message for an annotated tag (leave empty for a lightweight tag)' })
-              if (message != null) run(repo, 'createTag', { name: branchName(name), message })
-            }, disabled: !repo.oid },
+            { label: 'Create Tag…', run: () => createTag(repo), disabled: !repo.oid },
             { label: 'Delete Tag…', run: async () => {
               const tags = await tagsOf(repo)
               if (!tags.length) return showError('This repository has no tags.')
@@ -1430,6 +1431,59 @@
           await ask('Copy', { value: text, hint: 'Press ⌘C / Ctrl+C, then Esc.' })
         }
       }
+      const commitMetadata = new WeakMap()
+      async function copyCommit(repo, c, field, currentRepo) {
+        let meta = commitMetadata.get(c)
+        if (!meta && field === 'hash') meta = commitInfo.get(`${repo.path}|${c.hash}`)
+        if (!meta) {
+          meta = await plugin.request('scm.commitMeta', { repo: repo.path, hash: c.hash })
+          commitMetadata.set(c, meta)
+        }
+        if (currentRepo()) await copyText(meta[field])
+      }
+      async function compareCommit(repo, c, mode, currentRepo, loadedCommits) {
+        let ref
+        if (mode === 'ref') {
+          const refs = await refItems(repo, { tags: true })
+          if (!currentRepo()) return
+          const kinds = { branch: 'heads', cloud: 'remotes', tag: 'tags' }
+          const typed = {}
+          ref = await quickPick({ title: 'Compare with…', placeholder: 'Pick a branch, tag or commit', items: [
+            { label: 'Enter a ref or commit…', value: typed },
+            { label: 'HEAD', description: 'Current checkout', value: 'HEAD' },
+            ...refs.map((item) => ({ ...item, value: `refs/${kinds[item.icon]}/${item.value}` })),
+            ...loadedCommits().filter((commit) => commit.hash !== c.hash).map((commit) => ({ label: commit.hash, description: commit.subject, value: commit.hash }))
+          ] })
+          if (!currentRepo() || ref == null) return
+          if (ref === typed) ref = await ask('Compare with ref or commit', { placeholder: 'Branch, tag, commit hash or HEAD', required: true })
+          if (!ref || !currentRepo()) return
+        }
+        const { base, hash, baseLabel, files } = await plugin.request('scm.compare', { repo: repo.path, hash: c.hash, mode, ...(ref ? { ref } : {}) })
+        if (!currentRepo()) return
+        const list = el('ul', { className: 'comparison-files' })
+        for (const file of files) list.append(historicalFileRow(repo, hash, file, base, currentRepo))
+        if (!files.length) list.append(el('li', { className: 'note', textContent: 'No file changes.' }))
+        const label = baseLabel.replace(/^refs\/(?:heads|remotes|tags)\//, '')
+        const heading = el('div', { className: 'note comparison-heading', textContent: `${label} → ${c.hash}` })
+        showDialog('Compare Commits', el('div', { className: 'scroll' }, heading, list), true)
+        list.querySelector('button')?.focus()
+      }
+      async function addCommitToChat(repo, c, currentRepo) {
+        const { chats, agent, hash } = await plugin.request('scm.commitChats', { repo: repo.path, hash: c.hash })
+        if (!currentRepo()) return
+        const newChat = `New chat with ${agent}`
+        const target = await quickPick({ title: 'Add Commit to Chat', placeholder: 'Choose a chat', items: [
+          { label: newChat, value: { label: newChat } },
+          ...chats.map(({ id, label }) => ({ label, value: { chatId: id, label } }))
+        ] })
+        if (!target || !currentRepo()) return
+        const question = await ask('Add Commit to Chat', {
+          placeholder: 'Ask a question (optional)',
+          hint: `${target.label} · ${c.hash} ${c.subject} · Enter sends. Esc cancels.`
+        })
+        if (question == null || !currentRepo()) return
+        await plugin.request('scm.addToChat', { repo: repo.path, hash, ...(target.chatId ? { chatId: target.chatId } : { agent }), question })
+      }
       async function openCommitChanges(repo, commit, currentRepo) {
         cancelPreview()
         const revision = historyRevision(repo)
@@ -1440,20 +1494,54 @@
           await openDiff(selected, file, { hash: info.hash, pinned: true })
         }
       }
-      function commitMenu(repo, c) {
+      function commitMenu(repo, c, currentRepo, loadedCommits) {
         const onBranch = !!repo.branch && !repo.detached
+        const { path } = repo
+        const hash = c.hash
+        const action = (label, fn, disabled = false) => ({ label, disabled, run: async () => {
+          const current = currentRepo()
+          if (!current) return
+          try { await fn(current) } catch (e) { if (currentRepo()) showError(e.message || String(e)) }
+        } })
+        const request = (method) => () => plugin.request(method, { repo: path, hash })
+        const compare = (mode) => (current) => compareCommit(current, c, mode, currentRepo, loadedCommits)
+        const reset = (mode) => async () => {
+          if (!(await confirm(`Move ${repo.branch} back to ${hash}? Later commits' changes stay ${mode === 'soft' ? 'staged' : 'in your files, unstaged'}.`, 'Reset'))) return
+          const current = currentRepo()
+          if (current) run(current, 'resetTo', { hash, mode, branch: repo.branch })
+        }
         return [
-          { label: 'Copy Commit Hash', run: () => copyText(commitInfo.get(`${repo.path}|${c.hash}`)?.hash || c.hash) },
-          { label: 'Copy Commit Message', run: () => copyText(commitInfo.get(`${repo.path}|${c.hash}`)?.message || c.subject) },
+          action('Open Changes', (current) => openCommitChanges(current, c, currentRepo)),
+          action('Open on GitHub', request('scm.openGitHub')),
           '-',
-          { label: 'Checkout (Detached)', run: () => run(repo, 'checkoutCommit', { hash: c.hash }) },
-          { label: 'Create Branch From Commit…', run: () => createBranch(repo, c.hash) },
+          action('Checkout (Detached)', (current) => run(current, 'checkoutCommit', { hash })),
           '-',
-          { label: 'Cherry-pick Commit', run: () => run(repo, 'cherryPick', { hash: c.hash }) },
-          { label: 'Revert Commit', run: async () => await confirm(`Create a new commit that undoes ${c.hash} "${c.subject}"?`, 'Revert') && run(repo, 'revertCommit', { hash: c.hash }) },
-          { label: 'Reset Current Branch to Here', disabled: !onBranch, sub: [
-            { label: 'Soft (keep changes staged)', run: async () => await confirm(`Move ${repo.branch} back to ${c.hash}? Later commits' changes stay staged.`, 'Reset') && run(repo, 'resetTo', { hash: c.hash, mode: 'soft' }) },
-            { label: 'Mixed (keep changes unstaged)', run: async () => await confirm(`Move ${repo.branch} back to ${c.hash}? Later commits' changes stay in your files, unstaged.`, 'Reset') && run(repo, 'resetTo', { hash: c.hash, mode: 'mixed' }) }
+          action('Create Branch…', (current) => createBranch(current, { hash, currentRepo })),
+          '-',
+          action('Create Tag…', (current) => createTag(current, hash, currentRepo)),
+          '-',
+          action('Cherry Pick', (current) => run(current, 'cherryPick', { hash })),
+          '-',
+          action('Compare with Remote', compare('remote'), !repo.upstream),
+          action('Compare with Merge Base', compare('mergeBase'), !repo.upstream),
+          action('Compare with…', compare('ref')),
+          '-',
+          action('Copy Commit Hash', (current) => copyCommit(current, c, 'hash', currentRepo)),
+          action('Copy Commit Message', (current) => copyCommit(current, c, 'message', currentRepo)),
+          '-',
+          action('Add to Chat', (current) => addCommitToChat(current, c, currentRepo)),
+          action('Explain Changes', request('scm.explainCommit')),
+          '-',
+          { label: 'More Actions…', sub: [
+            action('Revert Commit', async () => {
+              if (!(await confirm(`Create a new commit that undoes ${hash} "${c.subject}"?`, 'Revert'))) return
+              const current = currentRepo()
+              if (current) run(current, 'revertCommit', { hash })
+            }),
+            { label: 'Reset Current Branch to Here', disabled: !onBranch, sub: [
+              action('Soft (keep changes staged)', reset('soft')),
+              action('Mixed (keep changes unstaged)', reset('mixed'))
+            ] }
           ] }
         ]
       }

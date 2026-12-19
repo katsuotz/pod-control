@@ -318,6 +318,115 @@ test('commit previews use historical paths and the first parent across renames, 
   assert.equal(await run(['status', '--porcelain']), '')
 })
 
+test('compares a selected commit with local upstream, merge base, and explicit refs', async t => {
+  const { repo, handlers, run, open } = await previewRepo(t)
+  const compare = (hash, mode, ref) => handlers['scm.compare']({ repo, hash, mode, ref })
+  const { 'scm.preview': preview, 'scm.context': context, 'scm.hunk': hunk } = handlers
+  const currentCommit = async () => (await run(['rev-parse', 'HEAD'])).trim()
+  const original = '[old].txt'
+  const file = '[new].txt'
+  const lines = Array.from({ length: 25 }, (_, i) => `line ${i + 1}`)
+  await writeFile(path.join(repo, original), lines.join('\n') + '\n')
+  await run(['add', '.'])
+  await run(['commit', '-qm', 'fork point'])
+  const fork = await currentCommit()
+  const branch = (await run(['branch', '--show-current'])).trim()
+  await run(['remote', 'add', 'origin', '.'])
+  await run(['switch', '-qc', 'upstream'])
+  const remoteLines = lines.with(3, 'upstream line')
+  await writeFile(path.join(repo, original), remoteLines.join('\n') + '\n')
+  await writeFile(path.join(repo, 'remote.txt'), 'upstream only\n')
+  await run(['add', '.'])
+  await run(['commit', '-qm', 'upstream changed'])
+  const upstream = await currentCommit()
+  await run(['update-ref', 'refs/remotes/origin/upstream', upstream])
+  await run(['switch', '-q', branch])
+  await run(['branch', '--set-upstream-to=origin/upstream'])
+  await run(['tag', '-am', 'annotated fork', 'fork-point', fork])
+  await rename(path.join(repo, original), path.join(repo, file))
+  const selectedLines = lines.with(20, 'selected line')
+  await writeFile(path.join(repo, file), selectedLines.join('\n') + '\n')
+  await run(['add', '-A'])
+  await run(['commit', '-qm', 'selected change'])
+  const selected = await currentCommit()
+  await writeFile(path.join(repo, file), 'at HEAD\n')
+  await run(['commit', '-qam', 'current HEAD'])
+  const head = await currentCommit()
+
+  const renamed = { status: 'R', orig: original, path: file }
+  const remote = await compare(selected.slice(0, 8), 'remote')
+  assert.deepEqual(remote, {
+    base: upstream, hash: selected, baseLabel: 'origin/upstream',
+    files: [renamed, { status: 'D', path: 'remote.txt' }]
+  })
+  const mergeBase = await compare(selected, 'mergeBase')
+  assert.deepEqual(mergeBase, { base: fork, hash: selected, baseLabel: 'Merge base with origin/upstream', files: [renamed] })
+  for (const ref of ['fork-point', 'refs/tags/fork-point', fork.slice(0, 8)]) {
+    assert.deepEqual(await compare(selected, 'ref', ref), { ...mergeBase, baseLabel: ref })
+  }
+  for (const ref of ['upstream', 'origin/upstream', 'refs/remotes/origin/upstream']) {
+    assert.deepEqual(await compare(selected, 'ref', ref), { ...remote, baseLabel: ref })
+  }
+  assert.deepEqual(await compare(selected, 'ref', 'HEAD'), {
+    base: head, hash: selected, baseLabel: 'HEAD', files: [{ status: 'M', path: file }]
+  })
+  assert.deepEqual((await compare(selected, 'ref', selected)).files, [])
+  for (const ref of ['--all', 'HEAD~1', 'missing-branch']) {
+    await assert.rejects(compare(selected, 'ref', ref), { code: 'invalid_params' })
+  }
+  await assert.rejects(compare(selected, 'other'), { code: 'invalid_params' })
+
+  const pin = (base) => open(file, { base, hash: selected, orig: original, pinned: true })
+  const remoteTab = await pin(remote.base)
+  const forkTab = await pin(mergeBase.base)
+  assert.notEqual(remoteTab.id, forkTab.id)
+  assert.notEqual(forkTab.id, (await pin(undefined)).id)
+  assert.deepEqual(await pin(upstream.slice(0, 8)), remoteTab)
+  const remoteDiff = await preview(remoteTab)
+  assert.equal(remoteDiff.commit, selected)
+  assert.equal(remoteDiff.base, upstream)
+  assert.equal(remoteDiff.orig, original)
+  assert.equal(remoteDiff.canEditHunks, undefined)
+  assert.match(remoteDiff.text, /-upstream line\n\+line 4/)
+  assert.match(remoteDiff.text, /-line 21\n\+selected line/)
+  assert.doesNotMatch((await preview(forkTab)).text, /upstream line/)
+  assert.deepEqual(await context({ ...remoteTab, revision: remoteDiff.revision, start: 20, count: 3 }),
+    { lines: selectedLines.slice(19, 22) })
+  assert.deepEqual(await preview({ ...remoteTab, revision: remoteDiff.revision }), { unchanged: true })
+  await assert.rejects(hunk({ ...remoteTab, revision: remoteDiff.revision, index: 0, action: 'stage' }), { code: 'invalid_params' })
+  await assert.rejects(open(file, { base: fork }), { code: 'invalid_params' })
+  await assert.rejects(pin('HEAD~1'), { code: 'invalid_params' })
+  await run(['switch', '--detach', '-q', head])
+  await assert.rejects(compare(selected, 'remote'), { code: 'unavailable', message: /upstream/ })
+})
+
+test('copies a full commit message and creates tags at the selected commit or HEAD', async t => {
+  const { repo, handlers, run } = await previewRepo(t)
+  const getMeta = hash => handlers['scm.commitMeta']({ repo, hash })
+  const tag = (name, options) => handlers['scm.run']({ repo, action: 'createTag', name, ...options })
+  const original = 'Subject\n\n  Indented body\nSecond line\u001fwith a separator\n\n'
+  await run(['commit', '--allow-empty', '-q', '--cleanup=verbatim', '-F', '-'], { input: original })
+  const selected = (await run(['rev-parse', 'HEAD'])).trim()
+  await run(['commit', '--allow-empty', '-qm', 'current HEAD'])
+  const head = (await run(['rev-parse', 'HEAD'])).trim()
+
+  assert.deepEqual(await getMeta(selected.slice(0, 8)), { hash: selected, message: original })
+  assert.equal((await handlers['scm.show']({ repo, hash: selected })).message, original.trim())
+  await tag('historical', { hash: selected.slice(0, 8) })
+  assert.equal((await run(['rev-parse', 'refs/tags/historical'])).trim(), selected)
+  await tag('annotated', { hash: selected, message: 'annotation' })
+  assert.equal((await run(['rev-parse', 'refs/tags/annotated^{commit}'])).trim(), selected)
+  assert.equal((await run(['cat-file', '-t', 'refs/tags/annotated'])).trim(), 'tag')
+  await tag('current')
+  assert.equal((await run(['rev-parse', 'refs/tags/current'])).trim(), head)
+  await run(['branch', '00000000'])
+  for (const hash of ['--all', 'HEAD', '00000000']) {
+    await assert.rejects(tag('invalid', { hash }), { code: 'invalid_params' })
+    await assert.rejects(getMeta(hash), { code: 'invalid_params' })
+  }
+  assert.equal(await run(['tag', '--list', 'invalid']), '')
+})
+
 test('hunk actions apply only the selected current hunk of tracked text', async t => {
   const { repo, handlers, events, run, open } = await previewRepo(t)
   const { 'scm.preview': preview, 'scm.hunk': hunk, 'scm.navigate': navigate } = handlers
@@ -830,7 +939,10 @@ test('commit details, commit actions, file history and .gitignore', async () => 
   assert.deepEqual((await log({ path: 'a.txt' })).map((c) => c.subject), ['two', 'one'])
 
   // Branch from a commit, cherry-pick it back, revert, reset, detached checkout.
-  await run('createBranch', { branch: 'old', base: one.hash })
+  const firstCommit = (await handlers['scm.commitMeta']({ repo, hash: one.hash })).hash
+  await git(repo, ['tag', one.hash])
+  await assert.rejects(run('createBranch', { branch: 'ambiguous', hash: one.hash }), /doesn't exist/)
+  await run('createBranch', { branch: 'old', hash: firstCommit })
   assert.equal(await readFile(path.join(repo, 'a.txt'), 'utf8'), '1\n')
   await writeFile(path.join(repo, 'd.txt'), 'd\n')
   await run('commit', { message: 'from old', all: true })
@@ -841,7 +953,8 @@ test('commit details, commit actions, file history and .gitignore', async () => 
   await run('revertCommit', { hash: (await log())[0].hash })
   assert.match((await log())[0].subject, /^Revert "from old"/)
   await assert.rejects(run('resetTo', { hash: rename.hash, mode: 'hard' }), /soft or mixed/)
-  await run('resetTo', { hash: rename.hash, mode: 'soft' })
+  await assert.rejects(run('resetTo', { hash: rename.hash, mode: 'soft', branch: 'old' }), /branch changed/)
+  await run('resetTo', { hash: rename.hash, mode: 'soft', branch: 'main' })
   let st = await status()
   assert.equal((await log())[0].subject, 'rename')
   assert.equal(st.staged.length + st.changes.length, 0) // pick + revert cancel out

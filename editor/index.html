@@ -791,7 +791,7 @@
 
     function sameFile(next) {
       return preview?.repo === next.repo && preview.path === next.path && preview.staged === next.staged
-        && preview.commit === next.commit;
+        && preview.commit === next.commit && preview.base === next.base;
     }
 
     function renderPreview(next) {
@@ -809,9 +809,11 @@
       fields['file-path'].title = caption;
       fields['file-path'].hidden = !caption;
       fields['file-name'].title = next.path;
-      fields.stage.textContent = next.commit ? next.commit.slice(0, 8)
+      fields.stage.textContent = next.base ? `${next.base.slice(0, 8)} → ${next.commit.slice(0, 8)}`
+        : next.commit ? next.commit.slice(0, 8)
         : next.untracked ? 'Untracked' : next.staged ? 'Staged' : 'Unstaged';
-      fields.stage.title = next.commit ? 'Commit ' + next.commit : statusLabel[next.status] ?? next.status ?? '';
+      fields.stage.title = next.base ? `${next.base} → ${next.commit}`
+        : next.commit ? 'Commit ' + next.commit : statusLabel[next.status] ?? next.status ?? '';
       fields.stage.hidden = false;
       fields.files.hidden = !!next.commit;
       fields.open.hidden = !!next.commit;

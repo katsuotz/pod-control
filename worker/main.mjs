@@ -145,6 +145,16 @@ export function parseLog(out) {
   })
 }
 
+function parseRepositoryLog(out) {
+  const fields = out.split('\0')
+  const commits = []
+  for (let i = 0; i + 6 < fields.length; i += 7) {
+    const [oid, parentOids, hash, subject, author, when, refs] = fields.slice(i, i + 7)
+    commits.push({ oid, parents: parentOids ? parentOids.split(' ') : [], hash, subject, author, when, refs })
+  }
+  return commits
+}
+
 // `--name-status -z`: status, path (renames and copies: status, old path, new path).
 export function parseNameStatus(out) {
   const t = out.split('\0')
@@ -1177,14 +1187,44 @@ export default function activate(orca, showDiff = showDiffTab) {
     return { message: text || null }
   })
 
-  orca.panels.handle('scm.log', async ({ repo, limit = 50, path: file } = {}) => {
+  orca.panels.handle('scm.log', async ({ repo, limit = 50, path: file, cursor } = {}) => {
     checkRepo(repo)
-    if (file != null) checkPaths(repo, [file])
     const n = Math.max(1, Math.min(500, Number(limit) || 50))
-    const format = `--format=%h${SEP}%s${SEP}%an${SEP}%ar${SEP}%D`
-    const { code, stdout } = await git(repo, ['--literal-pathspecs', 'log', `-n${n}`, format,
-      ...(file != null ? ['--follow', '--diff-merges=first-parent', '--name-status', '-z', '--', file] : [])], { maxOutput: MAX_PREVIEW_SIZE })
-    return { commits: code === 0 ? (file == null ? parseLog(stdout) : parseFileLog(stdout)) : [] }
+    const fields = ['%h', '%s', '%an', '%ar', '%D']
+    if (file != null) {
+      checkPaths(repo, [file])
+      const { code, stdout } = await git(repo, ['--literal-pathspecs', 'log', `-n${n}`, `--format=${fields.join(SEP)}`,
+        '--follow', '--diff-merges=first-parent', '--name-status', '-z', '--', file], { maxOutput: MAX_PREVIEW_SIZE })
+      return { commits: code === 0 ? parseFileLog(stdout) : [] }
+    }
+
+    if (cursor !== undefined && (!cursor || typeof cursor.head !== 'string' || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(cursor.head) ||
+      !Number.isInteger(cursor.offset) || cursor.offset < 1 || cursor.offset > 0x7fffffff)) {
+      throw fail('invalid_params', 'Invalid commit history cursor. Refresh commit history.')
+    }
+    const offset = cursor?.offset ?? 0
+    const size = Math.trunc(n)
+    const { code, stdout, stderr } = await git(repo, ['log', '--no-follow', '--no-show-signature', '--no-notes',
+      '--date-order', '--decorate=full', '-z', `--skip=${offset}`, `-n${size + 1}`,
+      `--format=${['%H', '%P', ...fields].join('%x00')}`,
+      ...(cursor ? [`${cursor.head}^{commit}`] : []), '--'], { maxOutput: MAX_PREVIEW_SIZE + 1 })
+    if (code !== 0) {
+      if (!cursor && /^fatal: your current branch '.*' does not have any commits yet\s*$/.test(stderr)) {
+        return { commits: [], nextCursor: null }
+      }
+      const details = stderr.trim()
+      throw fail('action_failed', ['Could not load commit history. Refresh commit history and try again.', details].filter(Boolean).join('\n'))
+    }
+    if (stdout.length > MAX_PREVIEW_SIZE) {
+      throw fail('action_failed', 'This page of commit history is too large. Try a smaller page size.')
+    }
+    const rows = parseRepositoryLog(stdout)
+    if (cursor && !rows.length) {
+      throw fail('action_failed', 'This commit history page is no longer available. Refresh commit history.')
+    }
+    const commits = rows.slice(0, size)
+    const nextCursor = rows.length > size ? { head: cursor?.head ?? rows[0].oid, offset: offset + commits.length } : null
+    return { commits, nextCursor }
   })
 
   const commitTree = ['--literal-pathspecs', 'diff-tree', '--no-commit-id', '--root', '-r', '-M', '--diff-merges=first-parent',

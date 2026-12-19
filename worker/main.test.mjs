@@ -101,6 +101,8 @@ async function previewRepo(t) {
   }
   await run(['init', '-q'])
   await run(['config', 'core.autocrlf', 'false'])
+  await run(['config', 'commit.gpgsign', 'false'])
+  await run(['config', 'core.hooksPath', process.platform === 'win32' ? 'NUL' : '/dev/null'])
   await run(['config', 'user.name', 'Test'])
   await run(['config', 'user.email', 'test@example.invalid'])
   const worker = activate({
@@ -144,6 +146,84 @@ test('status keeps working changes live and refreshes discovery and metadata on 
   assert.deepEqual((await status()).repos.map(r => r.path), [repo])
 })
 
+test('repository commit history interleaves dated merge parents across pages anchored to the original head', async t => {
+  const { repo, handlers, run } = await previewRepo(t)
+  const log = (options) => handlers['scm.log']({ repo, limit: 2, ...options })
+  const commit = (branch, mark, subject, seconds, parents = []) => [
+    `commit refs/heads/${branch}`,
+    `mark :${mark}`,
+    `committer Test <test@example.invalid> ${1700000000 + seconds} +0000`,
+    `data ${Buffer.byteLength(subject)}`,
+    subject,
+    ...parents.map((parent, index) => `${index ? 'merge' : 'from'} :${parent}`),
+    ''
+  ].join('\n')
+  const mainSubject = 'main tip\u001fwith a separator'
+  await run(['symbolic-ref', 'HEAD', 'refs/heads/graph-main'])
+  await run(['fast-import', '--quiet'], { input: [
+    commit('graph-main', 1, 'initial', 10),
+    commit('graph-main', 2, 'main change', 20, [1]),
+    commit('side', 3, 'side change', 30, [1]),
+    commit('graph-main', 4, mainSubject, 40, [2]),
+    commit('side', 5, 'side tip', 50, [3]),
+    commit('graph-main', 6, 'merge', 25, [4, 5])
+  ].join('\n') })
+  const [head, mainTip, sideTip, mainChange, sideChange, root] = (await run([
+    'rev-parse', 'HEAD', 'HEAD^1', 'HEAD^2', 'HEAD^1^', 'HEAD^2^', 'HEAD^1^^'
+  ])).trim().split('\n')
+  await run(['update-ref', 'refs/remotes/origin/side', sideTip])
+  await run(['tag', '-am', 'release', 'release', sideChange])
+
+  const first = await log()
+  assert.deepEqual(first.nextCursor, { head, offset: 2 })
+  assert.equal(first.commits[0].refs, 'HEAD -> refs/heads/graph-main')
+  assert.deepEqual(new Set(first.commits[1].refs.split(', ')), new Set(['refs/heads/side', 'refs/remotes/origin/side']))
+  assert.deepEqual(Object.keys(first.commits[0]).sort(), ['author', 'hash', 'oid', 'parents', 'refs', 'subject', 'when'])
+  await run(['commit', '--allow-empty', '-qm', 'new head'])
+  const middle = await log({ cursor: first.nextCursor })
+  assert.deepEqual(middle.nextCursor, { head, offset: 4 })
+  assert.equal(middle.commits[1].refs, 'tag: refs/tags/release')
+  const last = await log({ cursor: middle.nextCursor })
+  assert.equal(last.nextCursor, null)
+  const rows = [...first.commits, ...middle.commits, ...last.commits]
+  assert.deepEqual(rows.map(({ oid, parents, subject }) => ({ oid, parents, subject })), [
+    { oid: head, parents: [mainTip, sideTip], subject: 'merge' },
+    { oid: sideTip, parents: [sideChange], subject: 'side tip' },
+    { oid: mainTip, parents: [mainChange], subject: mainSubject },
+    { oid: sideChange, parents: [root], subject: 'side change' },
+    { oid: mainChange, parents: [root], subject: 'main change' },
+    { oid: root, parents: [], subject: 'initial' }
+  ])
+  for (const row of rows) {
+    assert.match(row.hash, /^[0-9a-f]+$/)
+    assert.ok(row.oid.startsWith(row.hash))
+    assert.equal(row.author, 'Test')
+    assert.ok(row.when)
+  }
+
+  const refreshed = await log()
+  assert.deepEqual(refreshed.commits.map(row => row.subject), ['new head', 'merge'])
+  assert.deepEqual(refreshed.nextCursor, { head: refreshed.commits[0].oid, offset: 2 })
+  assert.deepEqual(refreshed.commits[0].parents, [head])
+})
+
+test('repository commit history handles an unborn branch and reports invalid or stale cursors', async t => {
+  const { repo, handlers, run } = await previewRepo(t)
+  const log = (options) => handlers['scm.log']({ repo, ...options })
+  assert.deepEqual(await log(), { commits: [], nextCursor: null })
+  await run(['commit', '--allow-empty', '-qm', 'initial'])
+  const head = (await run(['rev-parse', 'HEAD'])).trim()
+  assert.equal((await log()).nextCursor, null)
+
+  for (const cursor of [null, {}, { head: '--all', offset: 1 }, { head: head.slice(0, 7), offset: 1 },
+    ...[undefined, 0, -1, 0.5, '1', 0x80000000].map(offset => ({ head, offset }))]) {
+    await assert.rejects(log({ cursor }), { code: 'invalid_params', message: /Refresh/ })
+  }
+  await assert.rejects(log({ cursor: { head: '0'.repeat(head.length), offset: 1 } }),
+    { code: 'action_failed', message: /Refresh/ })
+  await assert.rejects(log({ cursor: { head, offset: 1 } }), { code: 'action_failed', message: /Refresh/ })
+})
+
 test('commit previews use historical paths and the first parent across renames, additions and deletions', async t => {
   const { repo, handlers, run, open } = await previewRepo(t)
   const { 'scm.preview': preview, 'scm.context': context, 'scm.patchPage': page, 'scm.show': show, 'scm.log': log,
@@ -183,7 +263,9 @@ test('commit previews use historical paths and the first parent across renames, 
   await writeFile(attributes, '*.txt -diff\n')
 
   const history = (await log({ repo, path: file })).commits
-  assert.deepEqual(history.find(commit => commit.subject === 'rename')?.orig, old)
+  const renamedHistory = history.find(commit => commit.subject === 'rename')
+  assert.equal(renamedHistory?.orig, old)
+  assert.deepEqual(Object.keys(renamedHistory).sort(), ['author', 'hash', 'orig', 'path', 'refs', 'subject', 'when'])
   assert.equal(history.find(commit => commit.subject === 'original')?.path, old)
   assert.equal(history.find(commit => commit.subject === 'resolved merge')?.path, file)
   assert.deepEqual((await show({ repo, hash: merge })).files, [{ status: 'M', path: file }])

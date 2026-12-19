@@ -22,11 +22,15 @@
       * { box-sizing: border-box; }
       body {
         margin: 0;
-        padding: 5px 4px 16px;
+        height: 100dvh;
+        display: flex;
+        flex-direction: column;
+        overflow: hidden;
         font: 13px/1.4 var(--orca-font-sans, system-ui, sans-serif);
         color: var(--fg);
         background: var(--bg);
       }
+      #changesPane { flex: 1; min-height: 0; overflow: auto; padding: 5px 4px 16px; }
       svg.i { width: 15px; height: 15px; stroke: currentColor; fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; flex-shrink: 0; }
       button {
         font: inherit;
@@ -61,6 +65,7 @@
       .filter input { width: 100%; box-sizing: border-box; font: inherit; font-size: 12px; color: var(--fg); background: var(--bg); border: 1px solid var(--line); border-radius: var(--radius); padding: 3px 6px; }
       .filter input:focus { outline: none; border-color: var(--accent); }
       button.ib.on { background: var(--soft); color: var(--accent); }
+      button.ib.history-toggle.on { background: var(--hover); color: var(--fg); }
       .top { display: flex; align-items: center; gap: 2px; padding: 0 2px 4px; }
       #topTools { display: flex; flex-shrink: 0; }
       .where { flex: 1; min-width: 0; color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -147,19 +152,55 @@
       li.commit { display: flex; gap: 6px; align-items: baseline; padding: 1px 2px 1px 10px; font-size: 12px; min-width: 0; border-radius: 4px; }
       li.commit .entry { display: flex; flex: 1; align-items: baseline; gap: 6px; min-width: 0; text-align: left; border: 0; padding: 2px 0; }
       li.commit .s { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-      li.commit .h { font: 11px var(--mono); color: var(--accent); flex-shrink: 0; }
+      li.commit .h { font: 11px var(--mono); color: color-mix(in srgb, var(--fg) 72%, transparent); flex-shrink: 0; }
       li.commit:hover { background: var(--hover); }
-      li.commit .acts { margin-left: auto; }
-      li.commit:hover .acts, li.commit:focus-within .acts { display: inline-flex; }
-      .cinfo { margin: 2px 0 6px 10px; padding: 4px 6px; border-left: 2px solid var(--line); font-size: 12px; }
+      li.commit > .acts { display: flex; align-self: center; opacity: 0; }
+      li.commit:hover > .acts, li.commit:focus-within > .acts { opacity: 1; }
+      .cinfo { position: relative; padding: 4px 6px 7px var(--indent); font-size: 12px; }
       .cinfo .msg { white-space: pre-wrap; overflow-wrap: anywhere; margin-bottom: 4px; }
-      .cinfo .who { color: var(--muted); font-size: 11px; margin-bottom: 4px; }
-      .cinfo ul { margin: 0; padding: 0; list-style: none; }
+      .cinfo .who { color: var(--muted); font-size: 11px; margin-bottom: 4px; overflow-wrap: anywhere; }
+      .cinfo ul { margin: 0; padding: 0; list-style: none; content-visibility: auto; }
       .cinfo li.file { padding-left: 0; }
       li.commit .m { color: var(--muted); font-size: 11px; flex-shrink: 0; }
-      .tag { font-size: 10.5px; padding: 0 5px; border-radius: 999px; background: var(--soft); color: var(--muted); margin-left: 4px; }
 
-      /* Menu (drill-down submenus, so it fits a narrow sidebar) */
+      #historyPane { display: flex; flex: 0 0 40%; flex-direction: column; min-height: 0; border-top: 1px solid var(--line); }
+      #historyPane.collapsed { flex-basis: auto; }
+      .history-head { display: flex; flex: none; align-items: center; gap: 2px; padding: 2px 4px; min-width: 0; }
+      #historyToggle { flex: none; font-weight: 600; }
+      #historyToggle svg { color: var(--muted); transition: transform 0.1s; }
+      #historyToggle[aria-expanded="false"] svg { transform: rotate(-90deg); }
+      .history-context { flex: 1; min-width: 0; margin-left: 3px; display: flex; gap: 5px; }
+      .history-context span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11.5px; }
+      #historyBranch { color: var(--muted); }
+      #historyBody { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 0 4px 4px; }
+      .history-log { container-type: inline-size; }
+      .outgoing { color: var(--muted); font-size: 11px; padding: 3px 4px 3px 22px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .history-page { content-visibility: auto; }
+      .history-page:has(> .cinfo) { content-visibility: visible; }
+      #historyBody li.commit { height: 24px; padding: 0 2px 0 0; align-items: center; gap: 3px; }
+      .commit-graph { display: block; flex: none; height: 100%; stroke-width: 1.65; fill: none; pointer-events: none; }
+      .cinfo > .commit-graph { position: absolute; left: 0; top: 0; }
+      #historyBody .entry { align-items: center; overflow: hidden; }
+      #historyBody .s { flex: 0 1 auto; }
+      @media (forced-colors: none) {
+        #historyBody .entry:focus-visible { outline: none; }
+        #historyBody li.commit:has(> .entry:focus-visible) { background: color-mix(in srgb, var(--accent) 22%, transparent); }
+      }
+      #historyBody .m { margin-left: auto; }
+      .commit-author { font-size: 11px; max-width: 22%; color: var(--muted); white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+      .commit-refs { display: flex; flex: none; gap: 3px; max-width: 38%; min-width: 0; }
+      .commit-refs:empty { display: none; }
+      .commit-ref { --tint: #79b7ef; font-size: 10.5px; line-height: 15px; padding: 0 5px; border-radius: 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+        color: color-mix(in srgb, var(--tint) 45%, var(--fg)); background: color-mix(in srgb, var(--tint) 15%, transparent); border: 1px solid color-mix(in srgb, var(--tint) 30%, transparent); }
+      .commit-ref.current { border-color: var(--tint); background: color-mix(in srgb, var(--tint) 23%, transparent); }
+      .commit-ref.tag { --tint: #e7b557; }
+      .commit-ref.count { flex: none; }
+      @container (max-width: 530px) { #historyBody .h { display: none; } }
+      @container (max-width: 435px) { #historyBody .m { display: none; } }
+      @container (max-width: 320px) { .entry:has(.commit-ref) .commit-author { display: none; } }
+      .history-page-retry { margin-left: 6px; }
+
+      /* Menus */
       .menu {
         position: fixed;
         z-index: 50;
@@ -201,13 +242,37 @@
       .qmsg { font-size: 12px; color: var(--danger); padding: 4px 2px 0; }
       .qhint { font-size: 11.5px; color: var(--muted); padding: 4px 2px 0; }
       .qlist { max-height: 60vh; overflow: auto; margin-top: 4px; }
+      .qp.anchored { background: transparent; }
+      .anchored .qpbox {
+        position: absolute;
+        margin: 0;
+        width: min(300px, 100% - 12px);
+        display: flex;
+        flex-direction: column;
+        overflow: auto;
+        overscroll-behavior: contain;
+      }
+      .anchored .qlist { max-height: 196px; min-height: 0; overscroll-behavior: contain; }
+      .anchored .qtitle { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: none; }
+      .anchored input { flex: none; }
       .qi { display: flex; align-items: center; gap: 6px; padding: 3px 6px; border-radius: 4px; cursor: pointer; font-size: 13px; min-width: 0; }
       .qi.active { background: var(--accent); color: var(--accent-fg); }
       .qi .ql { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
       .qi .qd { color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
       .qi.active .qd { color: inherit; opacity: 0.8; }
-      .qpbox .ask { margin: 2px 2px 10px; white-space: pre-wrap; overflow-wrap: anywhere; }
-      .qpbox .btns { display: flex; justify-content: flex-end; gap: 6px; }
+      dialog.qpbox {
+        margin: auto;
+        padding: 12px;
+        width: min(300px, 100% - 12px);
+        max-width: none;
+        max-height: min(270px, 100% - 12px);
+        color: var(--fg);
+        overscroll-behavior: contain;
+      }
+      dialog.qpbox[open] { display: flex; flex-direction: column; gap: 12px; }
+      dialog.qpbox::backdrop { background: transparent; }
+      .qpbox .ask { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; overflow: auto; }
+      .qpbox .btns { display: flex; flex: none; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
       .qpbox .ok { background: var(--accent); border-color: var(--accent); color: #fff; }
       .qpbox pre { margin: 0; max-height: 70vh; overflow: auto; font: 11px/1.45 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
       .qpbox pre .cmd { color: var(--accent); }
@@ -215,14 +280,23 @@
     </style>
   </head>
   <body>
-    <div class="top">
-      <div class="where" id="where">Looking for the focused workspace…</div>
-      <span id="topTools"></span>
+    <div id="changesPane">
+      <div class="top">
+        <div class="where" id="where">Looking for the focused workspace…</div>
+        <span id="topTools"></span>
+      </div>
+      <div class="filter" id="filterRow" hidden><input id="filter" type="search" placeholder="Filter repositories and files" aria-label="Filter repositories and files" /></div>
+      <div class="error" id="error" role="alert" hidden></div>
+      <div id="repos"></div>
     </div>
-    <div class="filter" id="filterRow" hidden><input id="filter" type="search" placeholder="Filter repositories and files" aria-label="Filter repositories and files" /></div>
-    <div class="error" id="error" role="alert" hidden></div>
-    <div id="repos"></div>
+    <section id="historyPane" aria-label="Commit History" hidden>
+      <div class="history-head" id="historyHead">
+        <span class="history-context"><span id="historyRepo"></span><span id="historyBranch"></span></span>
+      </div>
+      <div id="historyBody"></div>
+    </section>
 
+    <script src="./commit-graph.js"></script>
     <script>
       'use strict'
       const plugin = window.orca.plugin
@@ -241,6 +315,7 @@
         publish: '<path d="M12 13v8"/><path d="M4 14.9A7 7 0 1 1 15.7 8h1.8a4.5 4.5 0 0 1 2.5 8.2"/><path d="m8 17 4-4 4 4"/>',
         plus: '<path d="M5 12h14"/><path d="M12 5v14"/>',
         minus: '<path d="M5 12h14"/>',
+        diff: '<rect x="2" y="4" width="20" height="16" rx="2"/><path d="M12 4v16M5 12h4m6 0h4m-2-2v4"/>',
         file: '<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/>',
         folder: '<path d="M3 7V5a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/>',
         tree: '<path d="M3 4v13a2 2 0 0 0 2 2h3M3 10h5M12 10h9M12 19h9M3 4h18"/>',
@@ -286,14 +361,22 @@
       const messages = new Map()    // repo -> draft commit message
       const missingMessages = new Set()
       const busyRepos = new Set()
-      const history = new Set()     // repos showing commit history
-      const logs = new Map()        // repo -> commits
+      let historyOpen = true
+      let historyRepoPath = null
+      const logs = new Map()
+      const historyViews = new Map()
+      let shownHistory = null
+      let historyFileFrame = null
+      let historyPageFrame = null
+      let restoringRepoFocus = false
+      let workspaceVersion = 0
+      let statusWorkspaceVersion = 0
       // ⌘/Ctrl+click and Shift+click select several files in one group; row actions then apply to all.
       let selection = { group: '', paths: new Set(), anchor: null }
       let pendingPreview = null
       const openCommits = new Set() // `${repo}|${hash}` expanded in the history list
       const commitInfo = new Map()  // `${repo}|${hash}` -> { message, author, date, files } (commits don't change)
-      const loadingLogs = new Set()
+      const loadingCommitInfo = new Map()
       const openWorkingDiff = new WeakMap()
       let fileView = 'list'
       let data = null
@@ -333,7 +416,6 @@
           if (!quiet) showError(error)
         } finally {
           busyRepos.delete(repo.path)
-          logs.delete(repo.path)
           render()
         }
         return error
@@ -581,11 +663,12 @@
 
       // items: [{ label, description, icon, value }]. With `input: true` it is a text box
       // that resolves to the typed text ('' allowed unless `required`). Esc resolves null.
-      function quickPick({ title, placeholder, items = [], value = '', input = false, required = false, validate, hint }) {
+      function quickPick({ title, placeholder, items = [], value = '', input = false, required = false, validate, hint, branchRepo }) {
         closeMenu()
         return new Promise((resolve) => {
+          const branchButton = () => [...$('repos').children].find((row) => row.dataset.repo === branchRepo.path)?.querySelector('.rhead .branch')
           const box = el('div', { className: 'qpbox', role: 'dialog' })
-          const overlay = el('div', { className: 'qp' }, box)
+          const overlay = el('div', { className: branchRepo ? 'qp anchored' : 'qp' }, box)
           const inp = el('input', { type: 'text', placeholder: placeholder || '', value, spellcheck: false })
           const msg = el('div', { className: 'qmsg', hidden: true })
           const list = el('ul', { className: 'qlist', role: 'listbox' })
@@ -593,9 +676,27 @@
             hint ? el('div', { className: 'qhint', textContent: hint }) : null, input ? null : list].filter(Boolean))
           let active = 0
           let shown = []
+          let repoObserver
+          const place = () => {
+            const r = branchButton()?.getBoundingClientRect()
+            if (!r || r.bottom <= 0 || r.top >= innerHeight) return done(null)
+            const above = r.top - 10
+            const below = innerHeight - r.bottom - 10
+            const up = below < 270 && above > below
+            box.style.maxHeight = `${Math.max(0, up ? above : below)}px`
+            box.style.left = `${Math.max(6, Math.min(r.left, overlay.clientWidth - box.offsetWidth - 6))}px`
+            box.style.top = up ? 'auto' : `${r.bottom + 4}px`
+            box.style.bottom = up ? `${innerHeight - r.top + 4}px` : 'auto'
+          }
           const done = (v) => {
             overlay.remove()
             document.removeEventListener('keydown', onKey, true)
+            if (branchRepo) {
+              repoObserver.disconnect()
+              window.removeEventListener('resize', place)
+              $('changesPane').removeEventListener('scroll', place)
+              branchButton()?.focus({ preventScroll: true })
+            }
             resolve(v)
           }
           const check = (v) => (required && !v ? 'A value is required.' : v && validate ? validate(v) : null)
@@ -641,6 +742,14 @@
           overlay.addEventListener('mousedown', (e) => { if (e.target === overlay) done(null) })
           document.addEventListener('keydown', onKey, true)
           document.body.append(overlay)
+          if (branchRepo) {
+            repoObserver = new MutationObserver(place)
+            repoObserver.observe($('repos'), { childList: true })
+            window.addEventListener('resize', place)
+            $('changesPane').addEventListener('scroll', place)
+            place()
+            if (!overlay.isConnected) return
+          }
           draw()
           inp.focus()
           inp.select()
@@ -664,20 +773,38 @@
       function confirm(text, ok = 'OK') {
         closeMenu()
         return new Promise((resolve) => {
-          const box = el('div', { className: 'qpbox', role: 'alertdialog' })
-          const overlay = el('div', { className: 'qp' }, box)
-          const done = (v) => { overlay.remove(); document.removeEventListener('keydown', onKey, true); resolve(v) }
-          const onKey = (e) => {
-            if (e.key === 'Escape') { e.preventDefault(); done(false) }
-            else if (e.key === 'Enter') { e.preventDefault(); done(true) }
+          const trigger = document.activeElement
+          const box = el('dialog', { className: 'qp qpbox', role: 'alertdialog' })
+          box.setAttribute('closedby', 'any')
+          box.setAttribute('aria-label', text)
+          const cancel = el('button', { textContent: 'Cancel', autofocus: true, onclick: () => box.close() })
+          const yes = el('button', { className: 'ok', textContent: ok, onclick: () => box.close('confirm') })
+          box.append(el('p', { className: 'ask', textContent: text }), el('div', { className: 'btns' }, cancel, yes))
+          const place = () => {
+            const r = trigger.getBoundingClientRect()
+            if (trigger === document.body || !trigger.isConnected || r.bottom <= 0 || r.top >= innerHeight) {
+              box.style.margin = 'auto'
+              box.style.inset = '0'
+              return
+            }
+            const top = r.bottom + 4 + box.offsetHeight <= innerHeight - 6 ? r.bottom + 4 : r.top - 4 - box.offsetHeight
+            const left = Math.max(6, Math.min(r.left, innerWidth - box.offsetWidth - 6))
+            box.style.margin = '0'
+            box.style.inset = `${Math.max(6, top)}px auto auto ${left}px`
           }
-          const yes = el('button', { className: 'ok', textContent: ok, onclick: () => done(true) })
-          box.append(el('p', { className: 'ask', textContent: text }),
-            el('div', { className: 'btns' }, el('button', { textContent: 'Cancel', onclick: () => done(false) }), yes))
-          overlay.addEventListener('mousedown', (e) => { if (e.target === overlay) done(false) })
-          document.addEventListener('keydown', onKey, true)
-          document.body.append(overlay)
-          yes.focus()
+          box.addEventListener('close', () => {
+            window.removeEventListener('resize', place)
+            $('changesPane').removeEventListener('scroll', place)
+            $('historyBody').removeEventListener('scroll', place)
+            box.remove()
+            resolve(box.returnValue === 'confirm')
+          })
+          document.body.append(box)
+          box.showModal()
+          place()
+          window.addEventListener('resize', place)
+          $('changesPane').addEventListener('scroll', place)
+          $('historyBody').addEventListener('scroll', place)
         })
       }
 
@@ -720,7 +847,7 @@
           { label: 'Create new branch from…', icon: 'plus', value: { from: true } },
           ...(await refItems(repo, { tags: true })).map((it) => ({ ...it, value: { ref: it.value } }))
         ]
-        const pick = await quickPick({ title: `Checkout to (${rel(repo.path)})`, placeholder: 'Select a ref to checkout', items })
+        const pick = await quickPick({ title: `Checkout to (${rel(repo.path)})`, placeholder: 'Select a ref to checkout', items, branchRepo: repo })
         if (!pick) return
         if (pick.create) return createBranch(repo)
         if (pick.from) return createBranch(repo, true)
@@ -909,7 +1036,7 @@
             { label: 'Push Tags', run: async () => { const remote = await pickRemote(repo, 'Push tags to'); if (remote) run(repo, 'pushTags', { remote }) }, disabled: noRemote }
           ] },
           '-',
-          { label: history.has(repo.path) ? 'Hide Commit History' : 'Show Commit History', run: () => toggleHistory(repo) },
+          { label: 'Show Commit History', run: () => showHistory(repo.path) },
           { label: 'Show Git Output', run: showOutput }
         ]
       }
@@ -1003,11 +1130,25 @@
           showError(e.message || String(e))
         }
       }
-      function bindHistoricalDiff(repo, hash, f, row, button) {
+      function bindHistoricalDiff(repo, hash, f, row, button, base, canOpen = () => true) {
         row.dataset.diff = ''
-        row.dataset.group = `${repo.path}|${hash}`
+        row.dataset.group = base ? `${repo.path}|${hash}|${base}` : `${repo.path}|${hash}`
         row.dataset.path = f.path
-        button.addEventListener('click', (e) => previewOnClick(e, row, (pinned) => openDiff(repo, f, { hash, pinned })))
+        button.addEventListener('click', (e) => previewOnClick(e, row, (pinned) => {
+          if (row.isConnected && !row.closest('[hidden]') && canOpen()) return openDiff(repo, f, { hash, ...(base ? { base } : {}), pinned })
+        }))
+      }
+      function fileButton(f, showDirectory) {
+        const slash = f.path.lastIndexOf('/')
+        return el('button', { className: 'fname', type: 'button', title: `${f.orig ? `${f.orig} → ` : ''}${f.path} • click to preview, double-click to pin` },
+          f.path.slice(slash + 1),
+          showDirectory && slash > 0 ? el('span', { className: 'dir', textContent: f.path.slice(0, slash) }) : null)
+      }
+      function historicalFileRow(repo, hash, f, base, canOpen) {
+        const name = fileButton(f, true)
+        const row = el('li', { className: `file${f.status === 'D' ? ' del' : ''}` }, name, el('span', { className: `st ${f.status}`, textContent: f.status }))
+        bindHistoricalDiff(repo, hash, f, row, name, base, canOpen)
+        return row
       }
       function cancelPreview() {
         if (pendingPreview) clearTimeout(pendingPreview.timer)
@@ -1023,7 +1164,10 @@
         }
         // Coalesce quick double-clicks before asking Orca to open the preview.
         const preview = { group, path, time: e.timeStamp, request: null }
-        preview.timer = setTimeout(() => { preview.request = open(false) }, 200)
+        preview.timer = setTimeout(() => {
+          preview.request = open(false)
+          if (!preview.request && pendingPreview === preview) pendingPreview = null
+        }, 200)
         pendingPreview = preview
       }
       const workingRows = (list = $('repos')) => [...list.querySelectorAll('li.working')].filter((row) => !row.closest('details:not([open])'))
@@ -1060,6 +1204,7 @@
         const next = rows[index < 0 ? (direction === 1 ? 0 : rows.length - 1) : (index + direction + rows.length) % rows.length]
         cancelPreview()
         selectOnly(next)
+        selectHistoryRepo(next.closest('details.repo').dataset.repo)
         next.scrollIntoView({ block: 'nearest' })
         openWorkingDiff.get(next)(false)
         return next
@@ -1155,9 +1300,7 @@
           updateSelection()
         }
         for (const f of visibleFiles) {
-          const slash = f.path.lastIndexOf('/')
-          const name = el('button', { className: 'fname', type: 'button', title: `${f.orig ? `${f.orig} → ` : ''}${f.path} • click to preview, double-click to pin` },
-            f.path.slice(slash + 1), fileView === 'list' && slash > 0 ? el('span', { className: 'dir', textContent: f.path.slice(0, slash) }) : null)
+          const name = fileButton(f, fileView === 'list')
           const open = (pinned) => openDiff(repo, f, { staged, untracked: !!f.untracked, pinned })
           const fa = el('span', { className: 'acts' })
           if (f.status !== 'D') fa.append(ib('file', 'Open File', () => openFile(repo, f)))
@@ -1217,17 +1360,66 @@
         return el('div', {}, head, list)
       }
 
-      async function loadLog(repo) {
-        if (loadingLogs.has(repo.path)) return
-        loadingLogs.add(repo.path)
+      const historyRevision = (repo) => JSON.stringify([repo.branch, repo.oid, repo.detached, repo.upstream, repo.ahead, repo.behind])
+      function pruneHistoryCommits(path, commits) {
+        const keep = new Set(commits.map((commit) => `${path}|${commit.hash}`))
+        for (const cache of [openCommits, commitInfo, loadingCommitInfo]) {
+          for (const key of cache.keys()) {
+            if (key.slice(0, key.lastIndexOf('|')) === path && !keep.has(key)) cache.delete(key)
+          }
+        }
+      }
+      function startHistoryLog(repo, history) {
+        const entry = { revision: historyRevision(repo), loading: true, history }
+        logs.set(repo.path, entry)
+        loadLog(repo.path, entry)
+        return entry
+      }
+      async function loadLog(path, entry) {
         try {
-          logs.set(repo.path, (await plugin.request('scm.log', { repo: repo.path, limit: 50 })).commits)
+          const { commits, nextCursor = null } = await plugin.request('scm.log', { repo: path, limit: 50 })
+          if (logs.get(path) !== entry) return
+          const history = entry.history
+          const first = history?.pages[0]
+          if (first?.length === commits.length && first.every((commit, index) => commit.oid === commits[index].oid &&
+              commit.hash === commits[index].hash && commit.parents.join(' ') === commits[index].parents.join(' ')) &&
+              history.firstCursor?.head === nextCursor?.head && history.firstCursor?.offset === nextCursor?.offset) {
+            if (JSON.stringify(first) !== JSON.stringify(commits)) history.pages[0] = commits
+          } else {
+            entry.history = { pages: [commits], firstCursor: nextCursor, nextCursor }
+            pruneHistoryCommits(path, commits)
+          }
         } catch (e) {
-          logs.set(repo.path, []) // don't retry in a loop
-          showError(e.message || String(e))
+          if (entry.history) entry.pageError = { message: e.message || String(e), refresh: true }
+          else entry.error = e.message || String(e)
         } finally {
-          loadingLogs.delete(repo.path)
-          render()
+          entry.loading = false
+          if (logs.get(path) === entry && historyRepoPath === path && historyOpen) renderHistory()
+        }
+      }
+      function historyPagingPaused(path) {
+        return historyRefreshPending.has(path) || historyStatusPaths.has(path)
+      }
+      async function loadHistoryPage(repo, entry) {
+        if (entry.loading || entry.loadingPage || entry.invalidated || historyPagingPaused(repo.path)) return
+        const { history } = entry
+        const cursor = history.nextCursor
+        if (!cursor) return
+        entry.loadingPage = true
+        entry.pageError = null
+        renderHistoryPageStatus(shownHistory, entry)
+        try {
+          const { commits, nextCursor = null } = await plugin.request('scm.log', { repo: repo.path, limit: 50, cursor })
+          if (logs.get(repo.path) !== entry || historyPagingPaused(repo.path) || entry.invalidated) return
+          if (commits.length) history.pages.push(commits)
+          history.nextCursor = nextCursor
+        } catch (e) {
+          if (logs.get(repo.path) === entry && !historyPagingPaused(repo.path) && !entry.invalidated) {
+            entry.pageError = { message: e.message || String(e), refresh: e.code === 'action_failed' || e.code === 'invalid_params' }
+          }
+        } finally {
+          entry.loadingPage = false
+          if (logs.get(repo.path) === entry && historyRepoPath === repo.path && historyOpen) renderHistory()
         }
       }
       async function copyText(text) {
@@ -1236,6 +1428,16 @@
         } catch {
           // The sandbox may block the clipboard: show it selected so ⌘C / Ctrl+C copies it.
           await ask('Copy', { value: text, hint: 'Press ⌘C / Ctrl+C, then Esc.' })
+        }
+      }
+      async function openCommitChanges(repo, commit, currentRepo) {
+        cancelPreview()
+        const revision = historyRevision(repo)
+        const info = await toggleCommit(repo, commit, true)
+        const file = info?.files[0]
+        const selected = currentRepo()
+        if (file && selected && historyRevision(selected) === revision) {
+          await openDiff(selected, file, { hash: info.hash, pinned: true })
         }
       }
       function commitMenu(repo, c) {
@@ -1255,77 +1457,338 @@
           ] }
         ]
       }
-      async function toggleCommit(repo, c) {
+      async function toggleCommit(repo, c, expanded) {
         const key = `${repo.path}|${c.hash}`
-        if (openCommits.has(key)) { openCommits.delete(key); return render() }
-        openCommits.add(key)
-        if (!commitInfo.has(key)) {
-          render()
-          try {
-            commitInfo.set(key, await plugin.request('scm.show', { repo: repo.path, hash: c.hash }))
-          } catch (e) {
+        if (expanded ?? !openCommits.has(key)) openCommits.add(key)
+        else openCommits.delete(key)
+        updateHistoryCommit(repo.path, c.hash)
+        if (!openCommits.has(key)) return
+        const cached = commitInfo.get(key)
+        if (cached) return cached
+        const pending = loadingCommitInfo.get(key)
+        if (pending) return pending
+        const request = Promise.resolve().then(() => plugin.request('scm.show', { repo: repo.path, hash: c.hash })).then((info) => {
+          if (loadingCommitInfo.get(key) !== request) return
+          commitInfo.set(key, info)
+          return info
+        }).catch((e) => {
+          if (loadingCommitInfo.get(key) === request) {
             openCommits.delete(key)
-            showError(e.message || String(e))
+            if (historyRepoPath === repo.path) showError(e.message || String(e))
           }
-        }
-        render()
+        }).finally(() => {
+          if (loadingCommitInfo.get(key) === request) {
+            loadingCommitInfo.delete(key)
+            updateHistoryCommit(repo.path, c.hash)
+          }
+        })
+        loadingCommitInfo.set(key, request)
+        return request
       }
-      function commitDetails(repo, hash) {
-        const info = commitInfo.get(`${repo.path}|${hash}`)
-        if (!info) return el('li', { className: 'note', textContent: 'Loading commit…' })
+      function commitDetails(info) {
+        if (!info) return { node: el('li', { className: 'cinfo' }, el('div', { className: 'note', textContent: 'Loading commit…' })) }
         const box = el('li', { className: 'cinfo' },
           el('div', { className: 'msg', textContent: info.message }),
           el('div', { className: 'who', textContent: `${info.author} <${info.email}> · ${info.date} · ${info.hash.slice(0, 10)}` }))
-        const list = el('ul')
-        for (const f of info.files) {
-          const slash = f.path.lastIndexOf('/')
-          const name = el('button', { className: 'fname', type: 'button', title: `${f.orig ? `${f.orig} → ` : ''}${f.path} • click to preview, double-click to pin` },
-            f.path.slice(slash + 1), slash > 0 ? el('span', { className: 'dir', textContent: f.path.slice(0, slash) }) : null)
-          const row = el('li', { className: `file${f.status === 'D' ? ' del' : ''}` }, name, el('span', { className: `st ${f.status}`, textContent: f.status }))
-          bindHistoricalDiff(repo, info.hash, f, row, name)
-          list.append(row)
-        }
-        if (!info.files.length) list.append(el('li', { className: 'note', textContent: 'No file changes.' }))
-        box.append(list)
-        return box
+        if (!info.files.length) box.append(el('div', { className: 'note', textContent: 'No file changes.' }))
+        return { node: box, info, next: 0 }
       }
-      function commitList(repo, commits) {
-        const list = el('ul')
-        for (const c of commits) {
-          const expanded = openCommits.has(`${repo.path}|${c.hash}`)
-          const button = el('button', { className: 'entry', type: 'button', title: `${c.hash} ${c.subject}\n${c.author}, ${c.when}${c.refs ? `\n${c.refs}` : ''}` },
-            el('span', { className: 'h', textContent: c.hash }),
-            el('span', { className: 's' }, c.subject, c.refs ? el('span', { className: 'tag', textContent: c.refs.replace(/^HEAD -> /, '') }) : null),
-            el('span', { className: 'm', textContent: c.when }))
-          button.dataset.commit = c.hash
-          button.setAttribute('aria-expanded', String(expanded))
-          button.addEventListener('click', () => toggleCommit(repo, c))
-          list.append(el('li', { className: 'commit' }, button,
-            el('span', { className: 'acts' }, ib('more', 'Commit Actions…', (b) => openMenu(b, commitMenu(repo, c))))))
-          if (expanded) list.append(commitDetails(repo, c.hash))
+      function updateCommitDetails(view, entry) {
+        const key = `${view.path}|${entry.commit.hash}`
+        const expanded = openCommits.has(key)
+        entry.button.setAttribute('aria-expanded', String(expanded))
+        const info = commitInfo.get(key)
+        if (entry.detail && (!expanded || entry.detail.info !== info)) {
+          entry.detail.node.remove()
+          view.fileJobs.delete(entry.detail)
+          entry.detail = null
+        }
+        if (!expanded) return
+        entry.detail ||= commitDetails(info)
+        if (entry.detail.graph !== entry.graph) {
+          const box = entry.detail.node
+          box.querySelector(':scope > .commit-graph')?.remove()
+          box.prepend(CommitGraph.draw(entry.graph, true))
+          box.style.setProperty('--indent', entry.indent + 'px')
+          entry.detail.graph = entry.graph
+        }
+        if (entry.row.nextSibling !== entry.detail.node) entry.row.after(entry.detail.node)
+        if (info && entry.detail.next < info.files.length) view.fileJobs.add(entry.detail)
+      }
+      function updateHistoryCommit(path, hash) {
+        const view = historyViews.get(path)
+        const entry = view?.entries.get(hash)
+        if (!entry) return
+        updateCommitDetails(view, entry)
+        if (view === shownHistory) scheduleHistoryFiles()
+      }
+      function scheduleHistoryFiles() {
+        if (historyFileFrame !== null || !historyOpen || !shownHistory?.fileJobs.size) return
+        historyFileFrame = requestAnimationFrame(() => {
+          historyFileFrame = null
+          const view = shownHistory
+          if (!historyOpen || !view?.node.isConnected) return
+          const detail = view.fileJobs.values().next().value
+          if (!detail) return
+          const { files, hash } = detail.info
+          const repo = { path: view.path }
+          const batch = el('ul')
+          const end = Math.min(detail.next + 32, files.length)
+          batch.style.containIntrinsicBlockSize = `auto ${(end - detail.next) * 22}px`
+          for (; detail.next < end; detail.next++) batch.append(historicalFileRow(repo, hash, files[detail.next]))
+          detail.node.append(batch)
+          view.fileJobs.delete(detail)
+          if (detail.next < files.length) view.fileJobs.add(detail)
+          scheduleHistoryFiles()
+        })
+      }
+      function updateCommitSummary(entry, commit) {
+        entry.commit = commit
+        const refs = commit.refs.split(', ').filter(Boolean).map(ref => {
+          const current = ref === 'HEAD' || ref.startsWith('HEAD -> ')
+          const tag = ref.startsWith('tag: ')
+          const label = ref.replace(/^(HEAD -> |tag: )?refs\/(heads|remotes|tags)\//, '')
+          return { label, kind: current ? 'current' : tag ? 'tag' : 'branch' }
+        })
+        const labels = refs.map(ref => ref.label).join(', ')
+        entry.button.title = `${commit.hash} ${commit.subject}\n${commit.author}, ${commit.when}${labels ? `\n${labels}` : ''}`
+        entry.subject.textContent = commit.subject
+        entry.author.textContent = commit.author
+        entry.refs.title = labels
+        const visible = refs.length === 2 && labels.length <= 18 ? 2 : 1
+        entry.refs.replaceChildren(...refs.slice(0, visible).map(ref => el('span', { className: 'commit-ref ' + ref.kind, textContent: ref.label })))
+        if (refs.length > visible) entry.refs.append(el('span', { className: 'commit-ref count', textContent: '+' + (refs.length - visible) }))
+        entry.when.textContent = commit.when
+      }
+      function appendHistoryPage(view, commits, previous) {
+        const list = el('ul', { className: 'history-page' })
+        list.style.containIntrinsicBlockSize = `auto ${commits.length * 24}px`
+        for (const commit of commits) {
+          const { hash } = commit
+          const subject = el('span', { className: 's' })
+          const author = el('span', { className: 'commit-author' })
+          const refs = el('span', { className: 'commit-refs' })
+          const when = el('span', { className: 'm' })
+          const button = el('button', { className: 'entry', type: 'button' }, subject, author, refs, when, el('span', { className: 'h', textContent: hash }))
+          button.dataset.commit = hash
+          const currentRepo = () => {
+            const repo = selectedHistoryRepo()
+            return historyOpen && shownHistory === view && repo?.path === view.path ? repo : null
+          }
+          const showActions = (anchor, point) => {
+            const repo = currentRepo()
+            if (!repo) return
+            const revision = historyRevision(repo)
+            const selected = () => {
+              const current = currentRepo()
+              return current && historyRevision(current) === revision ? current : null
+            }
+            const loadedCommits = () => logs.get(repo.path)?.history?.pages.flat() || []
+            cancelPreview()
+            openMenu(anchor, commitMenu(repo, entry.commit, selected, loadedCommits), { point, commitFocus: button })
+          }
+          const changes = ib('diff', 'Open Changes', () => {
+            const repo = currentRepo()
+            if (repo) openCommitChanges(repo, entry.commit, currentRepo)
+          })
+          const graph = view.graph.advance(commit)
+          const drawing = CommitGraph.draw(graph)
+          const row = el('li', { className: 'commit' }, drawing, button, el('span', { className: 'acts' }, changes))
+          const entry = { row, button, subject, author, refs, when, graph, indent: drawing.width.baseVal.value + 3, detail: previous?.entries.get(hash)?.detail }
+          button.addEventListener('click', () => { const repo = currentRepo(); if (repo) toggleCommit(repo, entry.commit) })
+          row.addEventListener('contextmenu', (e) => {
+            e.preventDefault()
+            e.stopPropagation()
+            const point = e.clientX || e.clientY || e.pointerType === 'mouse' ? { x: e.clientX, y: e.clientY } : undefined
+            showActions(button, point)
+          })
+          row.addEventListener('keydown', (e) => {
+            if (e.key !== 'ContextMenu' && !(e.key === 'F10' && e.shiftKey)) return
+            e.preventDefault()
+            e.stopPropagation()
+            showActions(e.target.closest('button') || button)
+          })
+          updateCommitSummary(entry, commit)
+          view.entries.set(hash, entry)
+          list.append(row)
+          updateCommitDetails(view, entry)
         }
         if (!commits.length) list.append(el('li', { className: 'note', textContent: 'No commits yet.' }))
-        return list
+        view.pages.append(list)
+        view.pageCount++
       }
-      const historyId = (repo) => `history-${encodeURIComponent(repo.path)}`
-      function toggleHistory(repo, visible = history.has(repo.path)) {
-        if (visible) history.delete(repo.path)
-        else history.add(repo.path)
-        currentRepoExpansion().set(repo.path, true)
-        render()
-        const details = [...$('repos').querySelectorAll('details.repo')].find((d) => d.dataset.repo === repo.path)
-        details?.querySelector('.history-toggle').focus({ preventScroll: true })
-      }
-      function historyView(repo) {
-        const head = el('div', { className: 'group' }, el('span', { className: 'grow', textContent: 'Commits' }),
-          el('span', { className: 'acts' }, ib('discard', 'Undo Last Commit', async () => await confirm('Undo the last commit? Its changes stay staged.') && run(repo, 'undoCommit'))),
-          ib('close', 'Hide Commit History', () => toggleHistory(repo)))
-        const commits = logs.get(repo.path)
-        if (!commits) {
-          loadLog(repo)
-          return el('div', { id: historyId(repo) }, head, el('div', { className: 'note', textContent: 'Loading…' }))
+      function buildHistoryView(path, content, history, previous) {
+        const view = { path, content, entries: new Map(), fileJobs: new Set(), scrollTop: previous?.scrollTop || 0, pageCount: 0 }
+        if (!history) {
+          view.node = el('div', { className: 'note', textContent: typeof content === 'string' ? content : 'Loading…' })
+          return view
         }
-        return el('div', { id: historyId(repo) }, head, commitList(repo, commits))
+        view.first = history.pages[0]
+        view.graph = new CommitGraph()
+        view.outgoing = el('div', { className: 'outgoing', hidden: true })
+        view.pages = el('div', { className: view.first.length ? 'history-log' : '' })
+        view.status = el('div', { className: 'note', role: 'status', hidden: true })
+        view.node = el('div', {}, view.outgoing, view.pages, view.status)
+        appendHistoryPage(view, view.first, previous)
+        return view
+      }
+      function renderHistoryPageStatus(view, entry) {
+        if (!view?.status || view.content !== entry.history) return
+        const status = entry.loadingPage ? 'Loading more commits…' : entry.pageError
+        if (status === view.pageStatus) return
+        view.pageStatus = status
+        view.status.hidden = !status
+        view.status.replaceChildren()
+        if (typeof status === 'string') view.status.textContent = status
+        else if (status) {
+          const retry = el('button', { className: 'history-page-retry', type: 'button', textContent: 'Retry', onclick: () => {
+            const repo = selectedHistoryRepo()
+            const current = repo && logs.get(repo.path)
+            if (!historyOpen || shownHistory !== view || current?.pageError !== status) return
+            if (status.refresh) refresh(false, repo.path)
+            else loadHistoryPage(repo, current)
+          } })
+          view.status.append(status.message, retry)
+        }
+      }
+      function scheduleHistoryPaging() {
+        if (historyPageFrame !== null || !historyOpen || !shownHistory?.pages) return
+        historyPageFrame = requestAnimationFrame(() => {
+          historyPageFrame = null
+          const repo = selectedHistoryRepo()
+          const entry = repo && logs.get(repo.path)
+          const view = shownHistory
+          const history = entry?.history
+          if (!historyOpen || !history || view?.content !== history || !view.node.isConnected) return
+          const body = $('historyBody')
+          if (view.pageCount < history.pages.length) {
+            appendHistoryPage(view, history.pages[view.pageCount])
+            if (view.retryScroll) restoreHistoryScroll(view, body)
+            scheduleHistoryFiles()
+            scheduleHistoryPaging()
+            return
+          }
+          if (view.retryScroll) {
+            body.scrollTop = view.scrollTop
+            view.retryScroll = false
+          }
+          if (!history.nextCursor || entry.loadingPage || entry.loading || entry.invalidated || entry.pageError || historyPagingPaused(repo.path)) return
+          if (body.clientHeight && body.scrollHeight - body.scrollTop - body.clientHeight <= 120) loadHistoryPage(repo, entry)
+        })
+      }
+      const selectedHistoryRepo = () => statusWorkspaceVersion === workspaceVersion && data?.repos.find((repo) => repo.path === historyRepoPath)
+      $('historyBody').addEventListener('scroll', scheduleHistoryPaging)
+      window.addEventListener('resize', scheduleHistoryPaging)
+      const historyToggle = ib('chevron', 'Commit History', () => { historyOpen = !historyOpen; renderHistory() }, 'Commits')
+      historyToggle.id = 'historyToggle'
+      historyToggle.setAttribute('aria-controls', 'historyBody')
+      const historyRefresh = ib('refresh', 'Refresh Commit History', () => {
+        const repo = selectedHistoryRepo()
+        if (historyOpen && repo && !repo.error) refresh(false, repo.path)
+      })
+      historyRefresh.id = 'historyRefresh'
+      $('historyHead').prepend(historyToggle)
+      $('historyHead').append(historyRefresh)
+
+      function selectHistoryRepo(path) {
+        if (!path || path === historyRepoPath || statusWorkspaceVersion !== workspaceVersion) return
+        historyRepoPath = path
+        renderHistory()
+      }
+      function showHistory(path) {
+        if (statusWorkspaceVersion !== workspaceVersion || !data?.repos.some((repo) => repo.path === path)) return
+        historyOpen = true
+        historyRepoPath = path
+        renderHistory()
+      }
+      function renderHistory() {
+        const repo = selectedHistoryRepo()
+        const pane = $('historyPane')
+        const body = $('historyBody')
+        const wasHidden = body.hidden
+        if (shownHistory && !wasHidden && !shownHistory.retryScroll) shownHistory.scrollTop = body.scrollTop
+        const visible = !!repo && historyOpen
+        if (!visible && menuEl?.classList.contains('commit-menu')) closeMenu()
+        pane.hidden = !repo
+        pane.classList.toggle('collapsed', !historyOpen)
+        historyToggle.setAttribute('aria-expanded', String(visible))
+        historyRefresh.hidden = body.hidden = !visible
+        for (const button of $('repos').querySelectorAll('.history-toggle')) {
+          const active = visible && button.closest('details.repo').dataset.repo === repo.path
+          button.classList.toggle('on', active)
+          button.setAttribute('aria-expanded', String(active))
+        }
+        if (!repo) {
+          delete pane.dataset.repo
+          if (shownHistory) body.replaceChildren()
+          shownHistory = null
+          return
+        }
+        pane.dataset.repo = repo.path
+        const name = rel(repo.path)
+        const branch = repo.detached ? `Detached HEAD${repo.oid ? ` (${repo.oid})` : ''}` : repo.branch || ''
+        $('historyRepo').textContent = name
+        $('historyRepo').title = repo.path
+        $('historyBranch').textContent = branch
+        $('historyBranch').title = branch
+        historyRefresh.disabled = !!repo.error
+        if (!visible) return
+
+        let log = logs.get(repo.path)
+        const sameRevision = log?.revision === historyRevision(repo)
+        if (!repo.error && (!sameRevision || log.invalidated)) log = startHistoryLog(repo, sameRevision ? log.history : undefined)
+        const error = repo.error || log.error
+        const history = error ? null : log.history
+        const content = error || history || log
+        let view = historyViews.get(repo.path)
+        if (view?.content !== content) {
+          const active = document.activeElement
+          const canRestoreFocus = shownHistory?.path === repo.path && body.contains(active)
+          const commit = canRestoreFocus ? active.dataset.commit : null
+          const file = canRestoreFocus && active.classList.contains('fname') ? active.closest('[data-diff]')?.dataset : null
+          view = buildHistoryView(repo.path, content, history, view)
+          showHistoryView(view, body)
+          if (commit) view.entries.get(commit)?.button.focus({ preventScroll: true })
+          if (file) [...body.querySelectorAll('[data-diff]')].find((row) => row.dataset.group === file.group && row.dataset.path === file.path)?.querySelector('.fname').focus({ preventScroll: true })
+        } else if (view !== shownHistory) {
+          showHistoryView(view, body)
+        } else if (wasHidden) {
+          restoreHistoryScroll(view, body)
+        }
+        if (history && view.first !== history.pages[0]) {
+          view.first = history.pages[0]
+          for (const commit of view.first) updateCommitSummary(view.entries.get(commit.hash), commit)
+        }
+        if (view.outgoing) {
+          view.outgoing.hidden = !repo.upstream || !repo.ahead || !view.first.length
+          if (!view.outgoing.hidden) view.outgoing.textContent = `Outgoing Changes · ${branch} ↑${repo.ahead}`
+        }
+        renderHistoryPageStatus(view, log)
+        scheduleHistoryFiles()
+        scheduleHistoryPaging()
+      }
+      function restoreHistoryScroll(view, body) {
+        body.scrollTop = view.scrollTop
+        view.retryScroll = body.scrollTop + 1 < view.scrollTop
+      }
+      function showHistoryView(view, body) {
+        if (menuEl?.classList.contains('commit-menu')) closeMenu()
+        body.replaceChildren(view.node)
+        restoreHistoryScroll(view, body)
+        shownHistory = view
+        historyViews.delete(view.path)
+        historyViews.set(view.path, view)
+        if (historyViews.size > 2) historyViews.delete(historyViews.keys().next().value)
+      }
+      function resetHistoryWorkspace() {
+        historyRepoPath = null
+        shownHistory = null
+        $('historyBody').replaceChildren()
+        logs.clear()
+        historyViews.clear()
+        openCommits.clear()
+        commitInfo.clear()
+        loadingCommitInfo.clear()
       }
 
       const filterQuery = () => $('filter').value.trim().toLowerCase()
@@ -1333,12 +1796,13 @@
       const repoMatches = (repo, q) => rel(repo.path).toLowerCase().includes(q) || (repo.branch || '').toLowerCase().includes(q)
       const fileMatches = (f, q) => !q || f.path.toLowerCase().includes(q) || (f.orig || '').toLowerCase().includes(q)
       const changeCount = (repo) => repo.error ? 0 : repo.staged.length + repo.changes.length + repo.conflicts.length
+      const repoIsOpen = (repo, expansion) => expansion.get(repo.path) ?? Boolean(changeCount(repo) || repo.state || repo.error)
 
       function repoView(repo, q) {
         const busy = busyRepos.has(repo.path)
         const total = changeCount(repo)
         const expansion = currentRepoExpansion()
-        let open = expansion.get(repo.path) ?? Boolean(total || repo.state || repo.error)
+        let open = repoIsOpen(repo, expansion)
         const details = el('details', { className: 'repo', open })
         details.dataset.repo = repo.path
         details.addEventListener('toggle', () => {
@@ -1367,21 +1831,12 @@
           const counts = repo.behind || repo.ahead ? `${repo.behind}↓ ${repo.ahead}↑` : null
           tools.append(ib('sync', `Synchronize Changes${counts ? ` (pull ${repo.behind}, push ${repo.ahead})` : ''}`, () => run(repo, 'sync'), counts, busy ? 'spin' : ''))
         } else if (busy) tools.append(ib('sync', 'Working…', () => {}, null, 'spin'))
-        const historyButton = ib('history', 'Show Commit History', () => toggleHistory(repo, details.open && history.has(repo.path)), null, 'history-toggle')
-        const updateHistoryButton = () => {
-          const visible = details.open && history.has(repo.path)
-          historyButton.title = visible ? 'Hide Commit History' : 'Show Commit History'
-          historyButton.setAttribute('aria-label', historyButton.title)
-          historyButton.setAttribute('aria-expanded', String(visible))
-          historyButton.classList.toggle('on', visible)
-        }
-        updateHistoryButton()
-        historyButton.setAttribute('aria-controls', historyId(repo))
-        details.addEventListener('toggle', updateHistoryButton)
+        const historyButton = ib('history', 'Show Commit History', () => showHistory(repo.path), null, 'history-toggle')
+        historyButton.setAttribute('aria-controls', 'historyBody')
         tools.append(
           ib('check', 'Commit', () => commit(repo)),
           historyButton,
-          ib('refresh', 'Refresh', () => refresh(true)),
+          ib('refresh', 'Refresh', () => refresh(true, repo.path)),
           moreButton('More Actions…', (b, hover) => openMenu(b, repoMenu(repo), { hover }))
         )
         details.append(el('summary', { className: 'rhead' },
@@ -1437,7 +1892,6 @@
 
         const fileQuery = repoMatches(repo, q) ? '' : q
         body.append(
-          history.has(repo.path) ? historyView(repo) : el('div', { id: historyId(repo), hidden: true }),
           fileGroup(repo, 'Merge Changes', repo.conflicts, 'conflicts', fileQuery) || '',
           fileGroup(repo, 'Staged Changes', repo.staged, 'staged', fileQuery) || '',
           fileGroup(repo, 'Changes', repo.changes, 'changes', fileQuery) || ''
@@ -1496,7 +1950,7 @@
           viewButton,
           ib('filter', onlyChanged ? 'Show All Repositories' : 'Show Only Repositories With Changes', () => { onlyChanged = !onlyChanged; render() }, null, onlyChanged ? 'on' : ''),
           ib('collapse', 'Collapse All Repositories', () => { const expansion = currentRepoExpansion(); for (const r of data?.repos || []) expansion.set(r.path, false); render() }),
-          ib('refresh', 'Refresh', () => { $('error').hidden = true; refresh(true) })
+          ib('refresh', 'Refresh', () => { $('error').hidden = true; refresh(true, historyRepoPath) })
         )
 
         const list = $('repos')
@@ -1512,20 +1966,27 @@
           if (data?.repos.length && !repos.length) list.append(el('div', { className: 'note', textContent: q ? 'No repositories or files match the filter.' : 'No repository has changes.' }))
         }
         updateSelection()
+        if (statusWorkspaceVersion === workspaceVersion) {
+          const rows = [...list.querySelectorAll('details.repo')]
+          if (!rows.some((row) => row.dataset.repo === historyRepoPath)) {
+            historyRepoPath = (rows.find((row) => row.open) || rows[0])?.dataset.repo || null
+          }
+        }
+        renderHistory()
         if (active?.classList.contains('file-view')) viewButton.focus({ preventScroll: true })
         if (focusRepo) {
           const box = [...list.querySelectorAll('details.repo')].find((d) => d.dataset.repo === focusRepo)
           let control
           if (caret) control = box?.querySelector('textarea')
           else if (active.classList.contains('history-toggle')) control = box?.querySelector('.history-toggle')
-          else if (active.dataset.commit) control = [...(box?.querySelectorAll('[data-commit]') || [])].find((b) => b.dataset.commit === active.dataset.commit)
           else if (active.dataset.folder) control = [...(box?.querySelectorAll('[data-folder]') || [])].find((s) => s.dataset.folder === active.dataset.folder)
           else if (focusRow) {
             const row = [...(box?.querySelectorAll('[data-diff]') || [])].find((r) => r.dataset.group === focusRow.group && r.dataset.path === focusRow.path)
             control = row?.querySelector('.fname')
           }
           if (control && !control.disabled && !control.closest('details:not([open]) > :not(summary)')) {
-            control.focus({ preventScroll: true })
+            restoringRepoFocus = true
+            try { control.focus({ preventScroll: true }) } finally { restoringRepoFocus = false }
             if (caret) control.setSelectionRange(caret[0], caret[1])
           }
         }
@@ -1533,37 +1994,66 @@
 
       let refreshJob = null
       let forcePending = false
+      let historyRefreshPending = new Set()
+      let historyStatusPaths = new Set()
       let ticks = 0
-      function refresh(force) {
+      function refresh(force, historyPath) {
         forcePending ||= !!force
+        if (historyPath) historyRefreshPending.add(historyPath)
         if (refreshJob) return refreshJob
         refreshJob = Promise.resolve().then(async () => {
           try {
             do {
               const forced = forcePending
+              const historyPaths = historyRefreshPending
               forcePending = false
-              await readStatus(forced)
-            } while (forcePending)
+              historyRefreshPending = new Set()
+              historyStatusPaths = historyPaths
+              try { await readStatus(forced, historyPaths) } finally { historyStatusPaths = new Set() }
+            } while (forcePending || historyRefreshPending.size)
           } finally {
             refreshJob = null
           }
         })
         return refreshJob
       }
-      async function readStatus(force) {
+      async function readStatus(force, historyPaths) {
+        const version = workspaceVersion
         try {
-          const prev = new Map(((data && data.repos) || []).map((r) => [r.path, r]))
-          const skip = force || ++ticks % 6 === 0 || filterQuery() ? [] : [...prev.keys()].filter((p) => repoExpansion.get(p) === false)
+          const prev = new Map((statusWorkspaceVersion === version ? data?.repos || [] : []).map((r) => [r.path, r]))
+          let skip = []
+          if (!force && historyPaths.size) {
+            skip = [...prev.keys()].filter((path) => !historyPaths.has(path))
+          } else if (!force && ++ticks % 6 !== 0 && !filterQuery()) {
+            skip = [...prev.keys()].filter((path) => repoExpansion.get(path) === false && !(historyOpen && path === historyRepoPath))
+          }
           const next = await plugin.request('scm.status', { skip, force: !!force }, { timeoutMs: 60000 })
+          if (version !== workspaceVersion) return
+          if (data && (next.workspace?.id !== data.workspace?.id || next.root !== data.root)) resetHistoryWorkspace()
           next.repos = next.repos.map((r) => (r.stale ? prev.get(r.path) : r)).filter(Boolean)
+          const paths = new Set(next.repos.map((repo) => repo.path))
+          for (const path of logs.keys()) {
+            if (!paths.has(path)) {
+              logs.delete(path)
+              historyViews.delete(path)
+              pruneHistoryCommits(path, [])
+            }
+          }
+          for (const path of historyPaths) {
+            const log = logs.get(path)
+            if (log && !log.loading) log.invalidated = true
+          }
           const json = JSON.stringify(next)
-          if (!force && json === lastJson) return
-          if (json !== lastJson) logs.clear()
+          if (!force && json === lastJson && statusWorkspaceVersion === version) {
+            if (historyOpen && historyPaths.has(historyRepoPath)) renderHistory()
+            return
+          }
           lastJson = json
           data = next
+          statusWorkspaceVersion = version
           render()
         } catch (e) {
-          showError(`The worker didn't answer: ${e.message || e}`)
+          if (version === workspaceVersion) showError(`The worker didn't answer: ${e.message || e}`)
         }
       }
 
@@ -1579,6 +2069,11 @@
         const first = workingRows()[0]
         if (first) { e.preventDefault(); focusFileRow(first) }
       })
+      for (const type of ['pointerdown', 'focusin', 'click', 'contextmenu']) {
+        $('repos').addEventListener(type, (e) => {
+          if (!restoringRepoFocus) selectHistoryRepo(e.target.closest('details.repo')?.dataset.repo)
+        }, true)
+      }
       document.addEventListener('pointerdown', (e) => {
         if (!pendingPreview) return
         const row = e.target.closest('[data-diff]')
@@ -1626,11 +2121,21 @@
       })
 
       let lastWs
+      let lastContextWorkspace
       let started = false
       window.orca.on('workspace.changed', ({ context }) => {
         const key = context ? `${context.workspaceId || ''}|${context.displayName}|${context.branch}` : ''
         if (key === lastWs) return
         lastWs = key
+        const identity = context ? context.workspaceId || context.displayName : null
+        if (identity !== lastContextWorkspace) {
+          lastContextWorkspace = identity
+          workspaceVersion++
+          missingMessages.clear()
+          historyRefreshPending.clear()
+          resetHistoryWorkspace()
+          renderHistory()
+        }
         cancelPreview()
         selection = { group: '', paths: new Set(), anchor: null }
         filteredRepoExpansion.clear()

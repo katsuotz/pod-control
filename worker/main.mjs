@@ -9,6 +9,7 @@ import { access, appendFile, constants, lstat, mkdir, open, readFile, readdir, r
 import { createHash, randomUUID } from 'node:crypto'
 import path from 'node:path'
 import { registerCommitTools } from './commit-tools.mjs'
+import { createRepositoryLog } from './history.mjs'
 
 const SKIP_DIRS = new Set([
   'node_modules', 'vendor', 'dist', 'build', 'out', 'target', 'Pods', 'venv',
@@ -31,7 +32,7 @@ function fail(code, message) {
 }
 const exists = (p) => access(p).then(() => true, () => false)
 
-export function git(cwd, args, { timeoutMs = 30_000, input, maxOutput = MAX_DIFF * 2 } = {}) {
+export function git(cwd, args, { timeoutMs = 30_000, input, maxOutput = MAX_DIFF * 2, onStdout } = {}) {
   const env = {
     ...process.env,
     GIT_TERMINAL_PROMPT: '0', // fail instead of hanging on a credential prompt nobody can see
@@ -53,8 +54,15 @@ export function git(cwd, args, { timeoutMs = 30_000, input, maxOutput = MAX_DIFF
     child.stdin.end(input)
     let stdout = ''
     let stderr = ''
+    let satisfied = false
     const timer = setTimeout(() => child.kill(), timeoutMs)
     child.stdout.setEncoding('utf8').on('data', (c) => {
+      if (satisfied) return
+      if (onStdout?.(c) === false) {
+        satisfied = true
+        child.kill()
+        return
+      }
       if (stdout.length < maxOutput) stdout += c.slice(0, maxOutput - stdout.length)
     })
     child.stderr.on('data', (c) => { if (stderr.length < 100_000) stderr += c })
@@ -64,7 +72,7 @@ export function git(cwd, args, { timeoutMs = 30_000, input, maxOutput = MAX_DIFF
     })
     child.on('close', (code) => {
       clearTimeout(timer)
-      resolve({ code, stdout, stderr })
+      resolve({ code: satisfied ? 0 : code, stdout, stderr })
     })
   })
 }
@@ -114,7 +122,7 @@ export function parseStatus(out, { includeIndex = false } = {}) {
   return r
 }
 
-// `git for-each-ref --format=%(HEAD)SEP%(refname)SEP%(upstream:short)SEP%(upstream:track) refs/heads refs/remotes`
+// The final object ID participates in the revision without sending every ID to the panel.
 export function parseRefs(out) {
   const local = []
   const remote = []
@@ -127,7 +135,7 @@ export function parseRefs(out) {
       remote.push({ name: ref.slice(13) })
     }
   }
-  return { local, remote }
+  return { local, remote, revision: createHash('sha256').update(out).digest('hex') }
 }
 
 // `git stash list --format=%gdSEP%s`
@@ -144,16 +152,6 @@ export function parseLog(out) {
     const [hash, subject, author, when, refs] = line.split(SEP)
     return { hash, subject, author, when, refs: refs || '' }
   })
-}
-
-function parseRepositoryLog(out) {
-  const fields = out.split('\0')
-  const commits = []
-  for (let i = 0; i + 6 < fields.length; i += 7) {
-    const [oid, parentOids, hash, subject, author, when, refs] = fields.slice(i, i + 7)
-    commits.push({ oid, parents: parentOids ? parentOids.split(' ') : [], hash, subject, author, when, refs })
-  }
-  return commits
 }
 
 // `--name-status -z`: status, path (renames and copies: status, old path, new path).
@@ -420,7 +418,7 @@ export default function activate(orca, showDiff = showDiffTab) {
 
   async function readMetadata(repo) {
     const [refs, stash, remotes, paths] = await Promise.all([
-      git(repo, ['for-each-ref', `--format=%(HEAD)${SEP}%(refname)${SEP}%(upstream:short)${SEP}%(upstream:track)`, 'refs/heads', 'refs/remotes']),
+      git(repo, ['for-each-ref', `--format=%(HEAD)${SEP}%(refname)${SEP}%(upstream:short)${SEP}%(upstream:track)${SEP}%(objectname)`, 'refs/heads', 'refs/remotes'], { maxOutput: MAX_PREVIEW_SIZE }),
       git(repo, ['stash', 'list', `--format=%gd${SEP}%s`]),
       git(repo, ['remote']),
       operationPaths(repo)
@@ -1211,44 +1209,18 @@ export default function activate(orca, showDiff = showDiffTab) {
     return { message: text || null }
   })
 
-  orca.panels.handle('scm.log', async ({ repo, limit = 50, path: file, cursor } = {}) => {
+  const repositoryLog = createRepositoryLog({ git, fail, maxOutput: MAX_PREVIEW_SIZE })
+  orca.panels.handle('scm.log', async ({ repo, limit = 50, path: file, cursor, scope, search } = {}) => {
     checkRepo(repo)
     const n = Math.max(1, Math.min(500, Number(limit) || 50))
-    const fields = ['%h', '%s', '%an', '%ar', '%D']
     if (file != null) {
       checkPaths(repo, [file])
+      const fields = ['%h', '%s', '%an', '%ar', '%D']
       const { code, stdout } = await git(repo, ['--literal-pathspecs', 'log', `-n${n}`, `--format=${fields.join(SEP)}`,
         '--follow', '--diff-merges=first-parent', '--name-status', '-z', '--', file], { maxOutput: MAX_PREVIEW_SIZE })
       return { commits: code === 0 ? parseFileLog(stdout) : [] }
     }
-
-    if (cursor !== undefined && (!cursor || typeof cursor.head !== 'string' || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(cursor.head) ||
-      !Number.isInteger(cursor.offset) || cursor.offset < 1 || cursor.offset > 0x7fffffff)) {
-      throw fail('invalid_params', 'Invalid commit history cursor. Refresh commit history.')
-    }
-    const offset = cursor?.offset ?? 0
-    const size = Math.trunc(n)
-    const { code, stdout, stderr } = await git(repo, ['log', '--no-follow', '--no-show-signature', '--no-notes',
-      '--date-order', '--decorate=full', '-z', `--skip=${offset}`, `-n${size + 1}`,
-      `--format=${['%H', '%P', ...fields].join('%x00')}`,
-      ...(cursor ? [`${cursor.head}^{commit}`] : []), '--'], { maxOutput: MAX_PREVIEW_SIZE + 1 })
-    if (code !== 0) {
-      if (!cursor && /^fatal: your current branch '.*' does not have any commits yet\s*$/.test(stderr)) {
-        return { commits: [], nextCursor: null }
-      }
-      const details = stderr.trim()
-      throw fail('action_failed', ['Could not load commit history. Refresh commit history and try again.', details].filter(Boolean).join('\n'))
-    }
-    if (stdout.length > MAX_PREVIEW_SIZE) {
-      throw fail('action_failed', 'This page of commit history is too large. Try a smaller page size.')
-    }
-    const rows = parseRepositoryLog(stdout)
-    if (cursor && !rows.length) {
-      throw fail('action_failed', 'This commit history page is no longer available. Refresh commit history.')
-    }
-    const commits = rows.slice(0, size)
-    const nextCursor = rows.length > size ? { head: cursor?.head ?? rows[0].oid, offset: offset + commits.length } : null
-    return { commits, nextCursor }
+    return repositoryLog({ repo, limit: n, cursor, scope, search })
   })
 
   const commitTree = ['--literal-pathspecs', 'diff-tree', '--no-commit-id', '--root', '-r', '-M', '--diff-merges=first-parent',

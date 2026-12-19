@@ -174,12 +174,20 @@
       .history-context { flex: 1; min-width: 0; margin-left: 3px; display: flex; gap: 5px; }
       .history-context span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11.5px; }
       #historyBranch { color: var(--muted); }
+      #historyScope, #historySearch select, #historySearch input { font: inherit; font-size: 12px; color: var(--fg); background: var(--bg);
+        border: 1px solid var(--line); border-radius: var(--radius); padding: 2px 4px; min-width: 0; }
+      #historyScope { width: min(112px, 34vw); }
+      #historySearch { display: flex; flex: none; align-items: center; gap: 4px; padding: 0 4px 3px; }
+      #historySearch input { flex: 1; }
+      #historySearch input::-webkit-search-cancel-button { display: none; }
+      #historySearch input[aria-invalid="true"] { border-color: var(--danger); }
       #historyBody { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 0 4px 4px; }
       .history-log { container-type: inline-size; }
       .outgoing { color: var(--muted); font-size: 11px; padding: 3px 4px 3px 22px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
       .history-page { content-visibility: auto; }
       .history-page:has(> .cinfo) { content-visibility: visible; }
       #historyBody li.commit { height: 24px; padding: 0 2px 0 0; align-items: center; gap: 3px; }
+      #historyBody .history-results li.commit { padding-left: 6px; }
       .commit-graph { display: block; flex: none; height: 100%; stroke-width: 1.65; fill: none; pointer-events: none; }
       .cinfo > .commit-graph { position: absolute; left: 0; top: 0; }
       #historyBody .entry { align-items: center; overflow: hidden; }
@@ -294,6 +302,21 @@
     <section id="historyPane" aria-label="Commit History" hidden>
       <div class="history-head" id="historyHead">
         <span class="history-context"><span id="historyRepo"></span><span id="historyBranch"></span></span>
+        <select id="historyScope" aria-label="Commit history scope" title="Incoming and outgoing use the last fetched upstream">
+          <option value="current">Current Branch</option>
+          <option value="all">All Branches</option>
+          <option value="incoming">Incoming</option>
+          <option value="outgoing">Outgoing</option>
+        </select>
+      </div>
+      <div id="historySearch" role="search" aria-label="Search commits" hidden>
+        <select id="historySearchField" aria-label="Search commits by">
+          <option value="message">Message</option>
+          <option value="author">Author</option>
+          <option value="hash">Hash</option>
+          <option value="date">Date</option>
+        </select>
+        <input id="historySearchInput" type="search" aria-label="Search commits" spellcheck="false" autocomplete="off" />
       </div>
       <div id="historyBody"></div>
     </section>
@@ -325,6 +348,7 @@
         ignore: '<circle cx="12" cy="12" r="9"/><path d="m5.6 5.6 12.8 12.8"/>',
         sparkle: '<path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z"/><path d="M19 15v4"/><path d="M17 17h4"/>',
         filter: '<path d="M22 3H2l8 9.46V19l4 2v-8.54L22 3z"/>',
+        search: '<circle cx="11" cy="11" r="7"/><path d="m16 16 4 4"/>',
         current: '<circle cx="12" cy="12" r="3"/><path d="M3 12h6"/><path d="M15 12h6"/>',
         incoming: '<path d="M17 7 7 17"/><path d="M17 17H7V7"/>',
         discard: '<path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/>',
@@ -367,6 +391,7 @@
       let historyRepoPath = null
       const logs = new Map()
       const historyViews = new Map()
+      const historyOptions = new Map()
       let shownHistory = null
       let historyFileFrame = null
       let historyPageFrame = null
@@ -1366,6 +1391,16 @@
       }
 
       const historyRevision = (repo) => JSON.stringify([repo.branch, repo.oid, repo.detached, repo.upstream, repo.ahead, repo.behind])
+      const historyLogRevision = (repo, scope) => scope === 'current' ? historyRevision(repo) : JSON.stringify([historyRevision(repo), repo.branches?.revision])
+      function optionsForHistory(path) {
+        if (!historyOptions.has(path)) historyOptions.set(path, { scope: 'current', field: 'message', draft: '', open: false, timer: null })
+        return historyOptions.get(path)
+      }
+      const historyOptionsKey = ({ scope, search }) => JSON.stringify([scope, search?.field, search?.value])
+      function currentHistoryLog(path, entry) {
+        const options = historyOptions.get(path)
+        return logs.get(path) === entry && options && historyOptionsKey(options) === entry.key
+      }
       function pruneHistoryCommits(path, commits) {
         const keep = new Set(commits.map((commit) => `${path}|${commit.hash}`))
         for (const cache of [openCommits, commitInfo, loadingCommitInfo]) {
@@ -1374,36 +1409,38 @@
           }
         }
       }
-      function startHistoryLog(repo, history) {
-        const entry = { revision: historyRevision(repo), loading: true, history }
+      function startHistoryLog(repo, options, history) {
+        const { scope, search } = options
+        const query = { scope, ...(search ? { search } : {}) }
+        const entry = { revision: historyLogRevision(repo, scope), key: historyOptionsKey(options), query, loading: true, history }
         logs.set(repo.path, entry)
         loadLog(repo.path, entry)
         return entry
       }
       async function loadLog(path, entry) {
         try {
-          const { commits, nextCursor = null } = await plugin.request('scm.log', { repo: path, limit: 50 })
-          if (logs.get(path) !== entry) return
+          const { commits, nextCursor = null } = await plugin.request('scm.log', { repo: path, limit: 50, ...entry.query })
+          if (!currentHistoryLog(path, entry)) return
           const history = entry.history
           const first = history?.pages[0]
           if (first?.length === commits.length && first.every((commit, index) => commit.oid === commits[index].oid &&
               commit.hash === commits[index].hash && commit.parents.join(' ') === commits[index].parents.join(' ')) &&
-              history.firstCursor?.head === nextCursor?.head && history.firstCursor?.offset === nextCursor?.offset) {
+              JSON.stringify(history.firstCursor) === JSON.stringify(nextCursor)) {
             if (JSON.stringify(first) !== JSON.stringify(commits)) history.pages[0] = commits
           } else {
             entry.history = { pages: [commits], firstCursor: nextCursor, nextCursor }
-            pruneHistoryCommits(path, commits)
+            if (entry.query.scope === 'current' && !entry.query.search) pruneHistoryCommits(path, commits)
           }
         } catch (e) {
           if (entry.history) entry.pageError = { message: e.message || String(e), refresh: true }
           else entry.error = e.message || String(e)
         } finally {
           entry.loading = false
-          if (logs.get(path) === entry && historyRepoPath === path && historyOpen) renderHistory()
+          if (currentHistoryLog(path, entry) && historyRepoPath === path && historyOpen) renderHistory()
         }
       }
       function historyPagingPaused(path) {
-        return historyRefreshPending.has(path) || historyStatusPaths.has(path)
+        return historyOptions.get(path)?.timer != null || historyRefreshPending.has(path) || historyStatusPaths.has(path)
       }
       async function loadHistoryPage(repo, entry) {
         if (entry.loading || entry.loadingPage || entry.invalidated || historyPagingPaused(repo.path)) return
@@ -1414,17 +1451,17 @@
         entry.pageError = null
         renderHistoryPageStatus(shownHistory, entry)
         try {
-          const { commits, nextCursor = null } = await plugin.request('scm.log', { repo: repo.path, limit: 50, cursor })
-          if (logs.get(repo.path) !== entry || historyPagingPaused(repo.path) || entry.invalidated) return
+          const { commits, nextCursor = null } = await plugin.request('scm.log', { repo: repo.path, limit: 50, cursor, ...entry.query })
+          if (!currentHistoryLog(repo.path, entry) || historyPagingPaused(repo.path) || entry.invalidated) return
           if (commits.length) history.pages.push(commits)
           history.nextCursor = nextCursor
         } catch (e) {
-          if (logs.get(repo.path) === entry && !historyPagingPaused(repo.path) && !entry.invalidated) {
+          if (currentHistoryLog(repo.path, entry) && !historyPagingPaused(repo.path) && !entry.invalidated) {
             entry.pageError = { message: e.message || String(e), refresh: e.code === 'action_failed' || e.code === 'invalid_params' }
           }
         } finally {
           entry.loadingPage = false
-          if (logs.get(repo.path) === entry && historyRepoPath === repo.path && historyOpen) renderHistory()
+          if (currentHistoryLog(repo.path, entry) && historyRepoPath === repo.path && historyOpen) renderHistory()
         }
       }
       async function copyText(text) {
@@ -1597,12 +1634,13 @@
         }
         if (!expanded) return
         entry.detail ||= commitDetails(info)
-        if (entry.detail.graph !== entry.graph) {
+        if (entry.detail.graph !== entry.graph || entry.detail.indent !== entry.indent) {
           const box = entry.detail.node
           box.querySelector(':scope > .commit-graph')?.remove()
-          box.prepend(CommitGraph.draw(entry.graph, true))
+          if (entry.graph) box.prepend(CommitGraph.draw(entry.graph, true))
           box.style.setProperty('--indent', entry.indent + 'px')
           entry.detail.graph = entry.graph
+          entry.detail.indent = entry.indent
         }
         if (entry.row.nextSibling !== entry.detail.node) entry.row.after(entry.detail.node)
         if (info && entry.detail.next < info.files.length) view.fileJobs.add(entry.detail)
@@ -1665,7 +1703,8 @@
           button.dataset.commit = hash
           const currentRepo = () => {
             const repo = selectedHistoryRepo()
-            return historyOpen && shownHistory === view && repo?.path === view.path ? repo : null
+            const options = historyOptions.get(view.path)
+            return historyOpen && shownHistory === view && repo?.path === view.path && options?.timer === null && historyOptionsKey(options) === view.key ? repo : null
           }
           const showActions = (anchor, point) => {
             const repo = currentRepo()
@@ -1683,10 +1722,10 @@
             const repo = currentRepo()
             if (repo) openCommitChanges(repo, entry.commit, currentRepo)
           })
-          const graph = view.graph.advance(commit)
-          const drawing = CommitGraph.draw(graph)
+          const graph = view.graph?.advance(commit)
+          const drawing = graph ? CommitGraph.draw(graph) : null
           const row = el('li', { className: 'commit' }, drawing, button, el('span', { className: 'acts' }, changes))
-          const entry = { row, button, subject, author, refs, when, graph, indent: drawing.width.baseVal.value + 3, detail: previous?.entries.get(hash)?.detail }
+          const entry = { row, button, subject, author, refs, when, graph, indent: drawing ? drawing.width.baseVal.value + 3 : 9, detail: previous?.entries.get(hash)?.detail }
           button.addEventListener('click', () => { const repo = currentRepo(); if (repo) toggleCommit(repo, entry.commit) })
           row.addEventListener('contextmenu', (e) => {
             e.preventDefault()
@@ -1705,20 +1744,21 @@
           list.append(row)
           updateCommitDetails(view, entry)
         }
-        if (!commits.length) list.append(el('li', { className: 'note', textContent: 'No commits yet.' }))
+        if (!commits.length) list.append(el('li', { className: 'note', textContent: view.emptyMessage }))
         view.pages.append(list)
         view.pageCount++
       }
-      function buildHistoryView(path, content, history, previous) {
-        const view = { path, content, entries: new Map(), fileJobs: new Set(), scrollTop: previous?.scrollTop || 0, pageCount: 0 }
+      function buildHistoryView(path, key, content, history, options, previous) {
+        const view = { path, key, content, entries: new Map(), fileJobs: new Set(), scrollTop: previous?.scrollTop || 0, pageCount: 0 }
         if (!history) {
           view.node = el('div', { className: 'note', textContent: typeof content === 'string' ? content : 'Loading…' })
           return view
         }
         view.first = history.pages[0]
-        view.graph = new CommitGraph()
+        if (!options.search) view.graph = new CommitGraph()
+        view.emptyMessage = options.search ? 'No matching commits.' : ({ incoming: 'No incoming commits.', outgoing: 'No outgoing commits.' }[options.scope] || 'No commits yet.')
         view.outgoing = el('div', { className: 'outgoing', hidden: true })
-        view.pages = el('div', { className: view.first.length ? 'history-log' : '' })
+        view.pages = el('div', { className: options.search ? 'history-log history-results' : 'history-log' })
         view.status = el('div', { className: 'note', role: 'status', hidden: true })
         view.node = el('div', {}, view.outgoing, view.pages, view.status)
         appendHistoryPage(view, view.first, previous)
@@ -1751,7 +1791,7 @@
           const entry = repo && logs.get(repo.path)
           const view = shownHistory
           const history = entry?.history
-          if (!historyOpen || !history || view?.content !== history || !view.node.isConnected) return
+          if (!historyOpen || !history || !currentHistoryLog(repo.path, entry) || view?.content !== history || !view.node.isConnected) return
           const body = $('historyBody')
           if (view.pageCount < history.pages.length) {
             appendHistoryPage(view, history.pages[view.pageCount])
@@ -1779,8 +1819,103 @@
         if (historyOpen && repo && !repo.error) refresh(false, repo.path)
       })
       historyRefresh.id = 'historyRefresh'
+      const historyScope = $('historyScope')
+      const historySearch = $('historySearch')
+      const historySearchField = $('historySearchField')
+      const historySearchInput = $('historySearchInput')
+      const historySearchToggle = ib('search', 'Search Commits', () => {
+        const repo = selectedHistoryRepo()
+        if (repo) setHistorySearch(!optionsForHistory(repo.path).open)
+      })
+      historySearchToggle.id = 'historySearchToggle'
+      historySearchToggle.setAttribute('aria-controls', 'historySearch')
+      const historySearchClear = ib('close', 'Clear Commit Search', () => {
+        historySearchInput.value = ''
+        updateHistorySearch()
+        historySearchInput.focus({ preventScroll: true })
+      })
+      historySearchClear.id = 'historySearchClear'
+      historySearch.append(historySearchClear)
       $('historyHead').prepend(historyToggle)
-      $('historyHead').append(historyRefresh)
+      $('historyHead').append(historySearchToggle, historyRefresh)
+
+      function setHistorySearch(open) {
+        const repo = selectedHistoryRepo()
+        if (!historyOpen || !repo || repo.error) return
+        const options = optionsForHistory(repo.path)
+        options.open = open
+        if (!open) {
+          clearTimeout(options.timer)
+          options.timer = null
+          options.draft = ''
+          options.search = options.error = null
+        }
+        renderHistory()
+        const control = open ? historySearchInput : historySearchToggle
+        control.focus({ preventScroll: true })
+      }
+      function isHistoryDate(value) {
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false
+        const date = new Date(value)
+        return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === value
+      }
+      function updateHistorySearch(delay = 0) {
+        const repo = selectedHistoryRepo()
+        if (!repo) return
+        const options = optionsForHistory(repo.path)
+        clearTimeout(options.timer)
+        options.field = historySearchField.value
+        options.draft = historySearchInput.value
+        historySearchClear.disabled = !options.draft
+        const value = options.draft.trim()
+        const apply = () => {
+          options.timer = null
+          options.error = value && options.field === 'date' && !isHistoryDate(value) ? 'Enter a date in YYYY-MM-DD format.' : null
+          options.search = value && !options.error ? { field: options.field, value } : null
+          if (historyOpen && historyRepoPath === repo.path) renderHistory()
+        }
+        if (delay && value) options.timer = setTimeout(apply, delay)
+        else apply()
+      }
+      historyScope.addEventListener('change', () => {
+        const repo = selectedHistoryRepo()
+        if (!repo) return
+        optionsForHistory(repo.path).scope = historyScope.value
+        updateHistorySearch()
+      })
+      historySearchField.addEventListener('change', () => updateHistorySearch())
+      historySearchInput.addEventListener('input', () => updateHistorySearch(220))
+      $('historyPane').addEventListener('keydown', (e) => {
+        if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === 'f') {
+          e.preventDefault()
+          setHistorySearch(true)
+        } else if (e.key === 'Escape' && historySearch.contains(e.target)) {
+          e.preventDefault()
+          e.stopPropagation()
+          setHistorySearch(false)
+        } else if (e.key === 'Enter' && e.target === historySearchInput) {
+          e.preventDefault()
+          updateHistorySearch()
+        }
+      })
+
+      function syncHistoryControls(repo, options, visible) {
+        historyScope.hidden = historySearchToggle.hidden = !visible
+        historySearch.hidden = !visible || !!repo.error || !options.open
+        historySearchToggle.setAttribute('aria-expanded', String(!historySearch.hidden))
+        historySearchToggle.classList.toggle('on', !historySearch.hidden)
+        if (!visible) return
+        historyScope.disabled = historySearchToggle.disabled = !!repo.error
+        for (const option of historyScope.options) {
+          option.disabled = !repo.upstream && (option.value === 'incoming' || option.value === 'outgoing')
+        }
+        if (historyScope.value !== options.scope) historyScope.value = options.scope
+        if (historySearchField.value !== options.field) historySearchField.value = options.field
+        if (historySearchInput.value !== options.draft) historySearchInput.value = options.draft
+        historySearchInput.placeholder = { message: 'Search commit messages', author: 'Search authors', hash: 'Search commit hashes', date: 'YYYY-MM-DD' }[options.field]
+        historySearchInput.setAttribute('aria-invalid', String(!!options.error))
+        historySearchClear.disabled = !options.draft
+      }
 
       function selectHistoryRepo(path) {
         if (!path || path === historyRepoPath || statusWorkspaceVersion !== workspaceVersion) return
@@ -1800,11 +1935,13 @@
         const wasHidden = body.hidden
         if (shownHistory && !wasHidden && !shownHistory.retryScroll) shownHistory.scrollTop = body.scrollTop
         const visible = !!repo && historyOpen
+        const options = repo && optionsForHistory(repo.path)
         if (!visible && menuEl?.classList.contains('commit-menu')) closeMenu()
         pane.hidden = !repo
         pane.classList.toggle('collapsed', !historyOpen)
         historyToggle.setAttribute('aria-expanded', String(visible))
         historyRefresh.hidden = body.hidden = !visible
+        syncHistoryControls(repo, options, visible)
         for (const button of $('repos').querySelectorAll('.history-toggle')) {
           const active = visible && button.closest('details.repo').dataset.repo === repo.path
           button.classList.toggle('on', active)
@@ -1826,19 +1963,28 @@
         historyRefresh.disabled = !!repo.error
         if (!visible) return
 
+        const scopeKey = historyOptionsKey(options)
+        const awaitingSearch = options.timer !== null
+        if (awaitingSearch && shownHistory?.path === repo.path) return
+        const missingUpstream = !repo.upstream && (options.scope === 'incoming' || options.scope === 'outgoing')
+        const note = repo.error || options.error || (missingUpstream ? 'No upstream branch configured.' : '') || (awaitingSearch ? 'Searching commits…' : '')
         let log = logs.get(repo.path)
-        const sameRevision = log?.revision === historyRevision(repo)
-        if (!repo.error && (!sameRevision || log.invalidated)) log = startHistoryLog(repo, sameRevision ? log.history : undefined)
-        const error = repo.error || log.error
+        const sameQuery = log?.key === scopeKey && log.revision === historyLogRevision(repo, options.scope)
+        if (!note && (!sameQuery || log.invalidated)) {
+          const keepPages = sameQuery && options.scope === 'current' && !options.search
+          log = startHistoryLog(repo, options, keepPages ? log.history : undefined)
+        }
+        const error = note || log.error
         const history = error ? null : log.history
         const content = error || history || log
         let view = historyViews.get(repo.path)
-        if (view?.content !== content) {
+        if (view?.content !== content || view?.key !== scopeKey) {
           const active = document.activeElement
-          const canRestoreFocus = shownHistory?.path === repo.path && body.contains(active)
+          const sameView = view?.key === scopeKey
+          const canRestoreFocus = sameView && shownHistory?.path === repo.path && body.contains(active)
           const commit = canRestoreFocus ? active.dataset.commit : null
           const file = canRestoreFocus && active.classList.contains('fname') ? active.closest('[data-diff]')?.dataset : null
-          view = buildHistoryView(repo.path, content, history, view)
+          view = buildHistoryView(repo.path, scopeKey, content, history, options, sameView ? view : undefined)
           showHistoryView(view, body)
           if (commit) view.entries.get(commit)?.button.focus({ preventScroll: true })
           if (file) [...body.querySelectorAll('[data-diff]')].find((row) => row.dataset.group === file.group && row.dataset.path === file.path)?.querySelector('.fname').focus({ preventScroll: true })
@@ -1852,7 +1998,7 @@
           for (const commit of view.first) updateCommitSummary(view.entries.get(commit.hash), commit)
         }
         if (view.outgoing) {
-          view.outgoing.hidden = !repo.upstream || !repo.ahead || !view.first.length
+          view.outgoing.hidden = options.scope !== 'current' || !!options.search || !repo.upstream || !repo.ahead || !view.first.length
           if (!view.outgoing.hidden) view.outgoing.textContent = `Outgoing Changes · ${branch} ↑${repo.ahead}`
         }
         renderHistoryPageStatus(view, log)
@@ -1878,6 +2024,8 @@
         $('historyBody').replaceChildren()
         logs.clear()
         historyViews.clear()
+        for (const options of historyOptions.values()) clearTimeout(options.timer)
+        historyOptions.clear()
         openCommits.clear()
         commitInfo.clear()
         loadingCommitInfo.clear()
@@ -2123,8 +2271,10 @@
           if (data && (next.workspace?.id !== data.workspace?.id || next.root !== data.root)) resetHistoryWorkspace()
           next.repos = next.repos.map((r) => (r.stale ? prev.get(r.path) : r)).filter(Boolean)
           const paths = new Set(next.repos.map((repo) => repo.path))
-          for (const path of logs.keys()) {
+          for (const [path, options] of historyOptions) {
             if (!paths.has(path)) {
+              clearTimeout(options.timer)
+              historyOptions.delete(path)
               logs.delete(path)
               historyViews.delete(path)
               pruneHistoryCommits(path, [])

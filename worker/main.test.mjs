@@ -150,6 +150,12 @@ test('status keeps working changes live and refreshes discovery and metadata on 
   const forced = (await status({ skip: [repo], force: true })).repos
   assert.deepEqual(forced.map(r => r.path), [repo, nested])
   assert.ok(forced[0].branches.local.some(branch => branch.name === 'external'))
+  const tip = (await run(['commit-tree', 'HEAD^{tree}', '-p', 'HEAD', '-m', 'side branch'])).trim()
+  await run(['update-ref', 'refs/heads/external', tip])
+  const moved = (await status({ force: true })).repos[0]
+  assert.equal(moved.oid, initial.oid)
+  assert.deepEqual(moved.branches.local, forced[0].branches.local)
+  assert.notEqual(moved.branches.revision, forced[0].branches.revision)
 
   await handlers['scm.run']({ repo, action: 'addRemote', name: 'local', url: nested })
   assert.ok(events.some(event => event.name === 'scm.refresh' && event.payload.repo === repo))

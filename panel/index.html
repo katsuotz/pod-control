@@ -1888,13 +1888,12 @@
       const repoMatches = (repo, q) => rel(repo.path).toLowerCase().includes(q) || (repo.branch || '').toLowerCase().includes(q)
       const fileMatches = (f, q) => !q || f.path.toLowerCase().includes(q) || (f.orig || '').toLowerCase().includes(q)
       const changeCount = (repo) => repo.error ? 0 : repo.staged.length + repo.changes.length + repo.conflicts.length
-      const repoIsOpen = (repo, expansion) => expansion.get(repo.path) ?? Boolean(changeCount(repo) || repo.state || repo.error)
 
       function repoView(repo, q) {
         const busy = busyRepos.has(repo.path)
         const total = changeCount(repo)
         const expansion = currentRepoExpansion()
-        let open = repoIsOpen(repo, expansion)
+        let open = expansion.get(repo.path) ?? true
         const details = el('details', { className: 'repo', open })
         details.dataset.repo = repo.path
         details.addEventListener('toggle', () => {

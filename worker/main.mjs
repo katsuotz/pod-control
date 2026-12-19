@@ -837,22 +837,37 @@ export default function activate(orca, showDiff = showDiffTab) {
 
   const hash = value => createHash('sha256').update(value).digest('hex')
 
-  async function diffDocument(dir, repo, file, staged, pinned, commit) {
-    // Orca custom editors require a file. Only an opaque tab id is stored on disk.
-    const folder = path.join(dir, '.orca-workspace-changes')
+  async function ensurePreviewFolder(folder) {
     await mkdir(folder).catch(error => { if (error.code !== 'EEXIST') throw error })
     if ((await lstat(folder)).isSymbolicLink() || await realpath(folder) !== folder) {
       throw fail('invalid_params', 'Cannot use a linked preview directory.')
     }
+  }
+
+  async function diffDocument(dir, repo, file, staged, pinned, commit) {
+    const folder = path.join(dir, '.orca-workspace-changes')
+    await ensurePreviewFolder(folder)
     if (knownRepos.has(dir)) {
       await writeFile(path.join(folder, '.gitignore'), '*.orcadiff\n.gitignore\n', { flag: 'wx' })
         .catch(error => { if (error.code !== 'EEXIST') throw error })
     }
-    const id = hash(JSON.stringify(pinned ? [dir, repo, file, commit ?? staged] : [dir]))
-    const label = path.basename(file).replace(/[^a-zA-Z0-9._ -]/g, '_').slice(0, 80)
-    const scope = commit ? `${commit.slice(0, 7)} ` : staged ? 'staged ' : ''
-    const name = pinned ? `${label} ${scope}${id.slice(0, 8)}` : 'Changes'
-    const target = path.join(folder, name + '.orcadiff')
+    // Orca uses the document basename as the tab title and its full path as the tab identity.
+    const identity = [dir, repo, file]
+    if (pinned) identity.push(commit ?? staged)
+    const id = hash(JSON.stringify(identity))
+    const tabFolder = path.join(folder, id.slice(0, 16))
+    await ensurePreviewFolder(tabFolder)
+    const label = path.basename(file).replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')
+    const scope = commit ? commit.slice(0, 7) : staged ? 'staged' : 'working'
+    const suffix = (pinned ? ' (' + scope + ')' : '') + '.orcadiff'
+    let name = ''
+    let remaining = 255 - Buffer.byteLength(suffix)
+    for (const character of label) {
+      remaining -= Buffer.byteLength(character)
+      if (remaining < 0) break
+      name += character
+    }
+    const target = path.join(tabFolder, name + suffix)
     const content = JSON.stringify({ id })
     try {
       await writeFile(target, content, { flag: 'wx' })

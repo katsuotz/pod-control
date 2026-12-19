@@ -36,7 +36,7 @@ test('safeRelPath', () => {
   assert.ok(!safeRelPath('/r', ''))
 })
 
-test('folder preview follows selection across repositories and keeps pinned diffs separate', async t => {
+test('folder previews show the filename, reuse the same file and isolate identical names and pins', async t => {
   const root = await realpath(await mkdtemp(path.join(tmpdir(), 'workspace-diff-')))
   t.after(() => rm(root, { recursive: true, force: true }))
   const handlers = {}
@@ -52,11 +52,11 @@ test('folder preview follows selection across repositories and keeps pinned diff
       }
     }
   }, async target => {
-    assert.equal(path.dirname(target), path.join(root, '.orca-workspace-changes'))
+    assert.equal(path.dirname(path.dirname(target)), path.join(root, '.orca-workspace-changes'))
     opened.push(target)
     return JSON.parse(await readFile(target, 'utf8'))
   })
-  const file = '[page] test.txt'
+  const file = '[page] café.txt'
   const [one, two] = ['api', 'web'].map(name => path.join(root, name))
   for (const repo of [one, two]) {
     await mkdir(repo)
@@ -69,24 +69,36 @@ test('folder preview follows selection across repositories and keeps pinned diff
   const open = handlers['scm.openDiff']
   const read = handlers['scm.preview']
   const preview = await open({ repo: one, path: file })
+  assert.equal(path.basename(opened[0]), file + '.orcadiff')
   const working = await read(preview)
   assert.match(working.text, /-api\n\+modified/)
   assert.deepEqual(await read({ ...preview, revision: working.revision }), { unchanged: true })
   const pinned = await open({ repo: one, path: file, staged: true, pinned: true })
   assert.notEqual(pinned.id, preview.id)
-  assert.deepEqual(await open({ repo: two, path: file }), preview)
-  assert.equal(opened[0], opened[2])
-  assert.match((await read(preview)).text, /\+web/)
+  assert.equal(path.basename(opened[1]), file + ' (staged).orcadiff')
+  const other = await open({ repo: two, path: file })
+  assert.notEqual(other.id, preview.id)
+  assert.notEqual(opened[0], opened[2])
+  assert.equal(path.basename(opened[2]), file + '.orcadiff')
+  assert.match((await read(other)).text, /\+web/)
+  assert.deepEqual(await open({ repo: one, path: file }), preview)
+  assert.equal(opened[0], opened[3])
+  assert.match((await read(preview)).text, /\+modified/)
   assert.match((await read(pinned)).text, /\+api/)
   await writeFile(path.join(two, file), 'second edit\n')
-  assert.match((await read(preview)).text, /\+second edit/)
+  assert.match((await read(other)).text, /\+second edit/)
   await git(two, ['add', '.'])
-  assert.equal((await read(preview)).text, '')
+  assert.equal((await read(other)).text, '')
   await Promise.all([open({ repo: one, path: file }), open({ repo: two, path: file, staged: true })])
-  assert.match((await read(preview)).text, /\+second edit/)
+  assert.match((await read(other)).text, /\+second edit/)
+  assert.match((await read(preview)).text, /\+modified/)
   await assert.rejects(open({ repo: one, path: '../web/wrong' }), /Bad file path/)
   await assert.rejects(open({ repo: root, path: 'api/file' }), /Unknown repository/)
   await assert.rejects(open({ repo: one, path: 'absent' }), /no longer available/)
+  const slot = path.dirname(opened[0])
+  await rename(slot, slot + '-moved')
+  await symlink(slot + '-moved', slot, 'junction')
+  await assert.rejects(open({ repo: one, path: file }), /linked preview directory/)
 })
 
 async function previewRepo(t) {
@@ -275,8 +287,9 @@ test('commit previews use historical paths and the first parent across renames, 
   assert.equal(added.commit, first)
   assert.equal(added.status, 'A')
   assert.deepEqual(context({ ...tab, revision: added.revision, start: 20, count: 2 }), { lines: values.slice(19, 21) })
-  assert.deepEqual(await open(file, { hash: renameCommit, orig: old }), tab)
-  const renamed = await preview(tab)
+  const renamedTab = await open(file, { hash: renameCommit, orig: old })
+  assert.notEqual(renamedTab.id, tab.id)
+  const renamed = await preview(renamedTab)
   assert.equal(renamed.orig, old)
   assert.match(renamed.text, /similarity index 100%/)
   assert.match(renamed.text, /rename from \[old\]\.txt/)
@@ -439,11 +452,12 @@ test('preview context uses the current 67,000-line new side across staging and s
   assert.equal(clean.text, '')
   assert.equal(clean.lineCount, undefined)
   await writeFile(path.join(repo, 'second.txt'), 'selected without newline')
-  assert.deepEqual(await open('second.txt'), workingTab)
+  const secondTab = await open('second.txt')
+  assert.notEqual(secondTab.id, workingTab.id)
   assert.throws(() => context({ ...removed, ...workingTab, start: 1, count: 1 }), { code: 'unavailable' })
-  const selected = await preview(workingTab)
+  const selected = await preview(secondTab)
   assert.equal(selected.lineCount, 1)
-  assert.deepEqual(context({ ...selected, ...workingTab, start: 1, count: 1 }), { lines: ['selected without newline'] })
+  assert.deepEqual(context({ ...selected, ...secondTab, start: 1, count: 1 }), { lines: ['selected without newline'] })
 })
 
 test('large text preview pages reconstruct the patch and preserve truncation above the capture cap', async t => {

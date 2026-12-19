@@ -112,6 +112,9 @@
       }
       .msgbox { position: relative; }
       .msgbox textarea { padding-right: 28px; }
+      .msgbox textarea[aria-invalid="true"] { border-color: var(--danger); outline-color: var(--danger); }
+      .message-error { display: none; color: var(--danger); font-size: 12px; margin: 3px 2px 0; }
+      .msgbox textarea[aria-invalid="true"] + .message-error { display: block; }
       .msgbox .ib.gen { position: absolute; top: 3px; right: 3px; }
       .commitrow { display: flex; margin: 4px 0; }
       .commitrow button { background: var(--accent); color: var(--accent-fg); border: 0; padding: 3px 6px; display: flex; align-items: center; justify-content: center; gap: 6px; }
@@ -280,6 +283,7 @@
       const collapsedFolders = new Set()
       const filteredCollapsedFolders = new Set()
       const messages = new Map()    // repo -> draft commit message
+      const missingMessages = new Set()
       const busyRepos = new Set()
       const history = new Set()     // repos showing commit history
       const logs = new Map()        // repo -> commits
@@ -337,7 +341,7 @@
       async function commit(repo, { amend = false, then = null, mode = 'auto' } = {}) {
         const message = (messages.get(repo.path) || '').trim()
         if (!message && !amend) {
-          showError('Write a commit message first.')
+          missingMessages.add(repo.path)
           return focusMessage(repo)
         }
         if (workingAgents() && !(await confirm(`${workingAgents() === 1 ? 'An agent is' : `${workingAgents()} agents are`} still working in this workspace and may change more files. Commit now anyway?`, 'Commit Anyway'))) return
@@ -350,6 +354,7 @@
         if (mode === 'staged' && !amend && !repo.staged.length) return showError('There are no staged changes to commit.')
         if (!(await run(repo, 'commit', { message, all, amend, ...(then ? { then } : {}) }))) {
           messages.delete(repo.path)
+          missingMessages.delete(repo.path)
           render()
         }
       }
@@ -385,12 +390,17 @@
         }
         render()
       }
+      function updateMessageValidity(repo, box) {
+        if (box.value.trim()) missingMessages.delete(repo.path)
+        box.setAttribute('aria-invalid', String(missingMessages.has(repo.path)))
+      }
       function focusMessage(repo) {
         const d = [...document.querySelectorAll('details.repo')].find((x) => x.dataset.repo === repo.path)
         const box = d?.querySelector('textarea')
         if (!box) return
         currentRepoExpansion().set(repo.path, true)
         d.open = true
+        updateMessageValidity(repo, box)
         box.focus()
       }
 
@@ -1296,7 +1306,10 @@
           value: messages.get(repo.path) || '', rows: 1
         })
         const grow = () => { box.style.height = 'auto'; box.style.height = `${Math.min(200, Math.max(30, box.scrollHeight + 2))}px` }
-        box.addEventListener('input', () => { messages.set(repo.path, box.value); grow() })
+        const warning = el('div', { id: 'message-error-' + encodeURIComponent(repo.path), className: 'message-error', role: 'alert', textContent: 'Enter a commit message.' })
+        box.setAttribute('aria-errormessage', warning.id)
+        updateMessageValidity(repo, box)
+        box.addEventListener('input', () => { messages.set(repo.path, box.value); updateMessageValidity(repo, box); grow() })
         if (box.value && details.open) requestAnimationFrame(grow)
         box.addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); commit(repo) } })
         const mainBtn = el('button', { className: 'main', type: 'button', title: 'Commit' }, icon('check'), repo.state === 'merge' ? 'Commit Merge' : 'Commit')
@@ -1311,7 +1324,7 @@
           { label: 'Generate Commit Message with an Agent', run: () => generateMessage(repo) }
         ]))
         const gen = generating.has(repo.path)
-        body.append(el('div', { className: 'msgbox' }, box,
+        body.append(el('div', { className: 'msgbox' }, box, warning,
             ib('sparkle', gen ? `Waiting for ${generating.get(repo.path)}… (click to stop waiting)` : 'Generate Commit Message with an Agent', () => generateMessage(repo), null, `gen${gen ? ' spin' : ''}`)),
           el('div', { className: 'commitrow' }, mainBtn, moreBtn))
 

@@ -73,7 +73,7 @@ function installDiffFind() {
   }
 
   function available() {
-    return !!preview && !Array.isArray(preview.conflicts);
+    return !!preview && !imageView.active && !Array.isArray(preview.conflicts);
   }
 
   function updateStatus(message) {

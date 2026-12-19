@@ -31,6 +31,7 @@ orca plugin open local.workspace-changes --panel scm
 
 - **Find a file.** Filter by repository or path. Switch between a flat list and a folder tree using the sidebar toolbar. Orca remembers your choice.
 - **Read a diff.** Choose **Split** or **Unified**. Highlights show exactly which text changed within a line. Expand a gap for more context or choose **Show full file** to read the surrounding code in the diff.
+- **Compare images.** PNG, JPEG, GIF, WebP, AVIF, BMP, ICO, and SVG files open in preview mode. Modified images appear side by side. Choose **Swipe** and drag the divider to compare them, or **100%** to inspect pixels at their original size. For SVGs, **Code** opens the text diff. Each version can be up to 12 MiB and 40 megapixels.
 - **Stage selected lines.** Click the `+` or `−` beside a change. Shift-click another sign to select a range in the same hunk. Select both the removed and added lines to stage a replacement together. Use the button above the hunk to stage or unstage the selection.
 - **Stage a whole hunk.** With no lines selected, use **Stage hunk** or **Unstage hunk**. **Discard** asks for confirmation before removing an unstaged hunk. These actions require a complete text diff for a modified, tracked file.
 - **Resolve conflicts.** Open a text file under **Merge Changes**. For each conflict, accept the current side, the incoming side, or both. Choose **Edit Result** to write your own resolution. Each choice updates the working file. Stage it separately after reviewing the result.

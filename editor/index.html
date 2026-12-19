@@ -139,6 +139,28 @@
     .notice { margin: 0; padding: 8px 16px; border-bottom: 1px solid var(--border); color: var(--warning); overflow-wrap: anywhere; }
     #error { color: var(--remove); }
     .viewer { grid-row: 4; min-height: 0; position: relative; overflow: auto; }
+    .images { --cut: 50%; display: grid; grid-template-rows: auto minmax(0, 1fr); height: 100%; min-height: 180px; }
+    .image-labels, .image-stage { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); }
+    .image-labels { background: var(--chrome); border-bottom: 1px solid var(--border); }
+    .image-labels div { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; padding: 8px 14px; }
+    .image-labels span { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+    .image-stage {
+      position: relative;
+      background: repeating-conic-gradient(color-mix(in srgb, var(--fg) 6%, var(--bg)) 0 25%, var(--bg) 0 50%) 0 0 / 20px 20px;
+    }
+    .image-pane { display: grid; place-items: safe center; min-height: 0; overflow: auto; padding: 16px; }
+    .image-pane img { display: block; width: 100%; height: 100%; min-width: 0; min-height: 0; object-fit: scale-down; }
+    .image-labels div + div, .images:not(.swipe) .image-pane + .image-pane { border-left: 1px solid var(--border); }
+    .image-pane p { padding: 6px 10px; background: var(--chrome); border-radius: 5px; overflow-wrap: anywhere; }
+    .images.actual img { width: auto; height: auto; }
+    .images:not(.actual) .image-pane { grid-template: minmax(0, 1fr) / minmax(0, 1fr); }
+    .images.swipe .image-pane { grid-area: 1 / 1; overflow: hidden; }
+    .images.swipe .image-pane:first-child { clip-path: inset(0 calc(100% - var(--cut)) 0 0); }
+    .images.swipe .image-pane:nth-child(2) { clip-path: inset(0 0 0 var(--cut)); }
+    .image-slider { position: absolute; inset: 0; margin: 0; width: 100%; height: 100%; opacity: 0; cursor: ew-resize; }
+    .image-divider { position: absolute; inset-block: 0; left: var(--cut); width: 2px; background: var(--fg); box-shadow: 0 0 2px var(--bg); pointer-events: none; }
+    .image-divider::after { content: '↔'; position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); background: var(--chrome); padding: 4px 8px; font-size: 17px; border: 1px solid var(--border); border-radius: 50%; }
+    .image-slider:focus-visible + .image-divider::after { outline: 2px solid var(--focus); }
     .columns, .row.split { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .columns {
       position: sticky;
@@ -290,6 +312,15 @@
     </div>
     <div class="controls" id="controls" hidden>
       <div class="counts" id="counts"><span class="add-count" id="adds"></span><span class="remove-count" id="removes"></span></div>
+      <div class="layout" id="image-source" role="group" aria-label="SVG view" hidden>
+        <button id="image-preview" type="button">Preview</button>
+        <button id="image-code" type="button">Code</button>
+      </div>
+      <div class="layout" id="image-layout" role="group" aria-label="Image comparison" hidden>
+        <button id="image-split" type="button">Side by side</button>
+        <button id="image-swipe" type="button">Swipe</button>
+      </div>
+      <button id="image-size" type="button" title="Show at actual size" hidden>100%</button>
       <div class="navigation" id="navigation" role="group" aria-label="Hunk navigation" hidden>
         <button id="previous" type="button" aria-label="Previous hunk" title="Previous hunk (Shift+F7)" aria-keyshortcuts="Shift+F7"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m6 15 6-6 6 6"/></svg></button>
         <span class="hunk-position" id="position" aria-live="polite"></span>
@@ -315,6 +346,7 @@
   <p class="notice" id="warning" role="status" hidden></p>
   <p class="notice" id="error" role="status" hidden></p>
   <main class="viewer" id="viewer" aria-label="Git patch" tabindex="0">
+    <section id="images" class="images" aria-label="Image preview" hidden></section>
     <div class="columns" id="columns" aria-hidden="true" hidden><span>Before</span><span>After</span></div>
     <div class="patch" id="patch" hidden></div>
     <pre id="raw" hidden></pre>
@@ -345,6 +377,7 @@
   <script src="./word-diff.js"></script>
   <script src="./find.js"></script>
   <script src="./conflicts.js"></script>
+  <script src="./images.js"></script>
   <script>
     const fields = Object.fromEntries(Array.from(document.querySelectorAll('[id]'), (node) => [node.id, node]));
     const { viewer, patch } = fields;
@@ -895,16 +928,16 @@
     }
 
     function drawPatch() {
-      const parsed = preview?.parsed;
+      const parsed = imageView.active ? null : preview?.parsed;
       const hasHunks = !!parsed?.hunks.length;
       syntaxObserver.disconnect();
       fields['syntax-picker'].hidden = !hasHunks;
       ranges?.disconnect();
       ranges = observeRanges();
-      const hasHidden = gaps.some(gap => gap.top + gap.bottom < gap.count);
-      const expanded = gaps.some(gap => gap.top || gap.bottom);
+      const hasHidden = !imageView.active && gaps.some(gap => gap.top + gap.bottom < gap.count);
+      const expanded = !imageView.active && gaps.some(gap => gap.top || gap.bottom);
       if (expanded && !hasHidden) fullView = true;
-      fields.expand.hidden = (!hasHidden && !(preview?.truncated && preview.patchLength));
+      fields.expand.hidden = imageView.active || (!hasHidden && !(preview?.truncated && preview.patchLength));
       fields.collapse.hidden = !expanded;
       headings = [];
       jumpPosition = null;
@@ -926,6 +959,10 @@
         patch.replaceChildren();
         hunkIndex = 0;
         if (!preview) return;
+        if (imageView.active) {
+          fields.empty.hidden = true;
+          return;
+        }
         if (preview.conflicts) {
           renderConflicts(preview, requestState);
           return;
@@ -988,6 +1025,7 @@
 
     function renderPreview(next) {
       const top = sameFile(next) ? viewer.scrollTop : 0;
+      const keepCode = sameFile(next) && preview.image && !imageView.active;
       if (!sameFile(next)) fullView = false;
       if (fields.error.dataset.operation !== 'settings') setNotice(fields.error, '');
       lineSet = null;
@@ -1018,15 +1056,16 @@
       fields.adds.textContent = `+${preview.parsed.added}`;
       fields.removes.textContent = `−${preview.parsed.removed}`;
       fields.counts.setAttribute('aria-label', `${preview.parsed.added} added, ${preview.parsed.removed} removed`);
+      imageView.load(preview, requestState, keepCode);
       renderView();
       viewer.scrollTop = top;
       syncNavigation();
     }
 
     function renderView() {
-      setNotice(fields.warning, preview.truncated ? 'Large diff. Counts reflect the lines shown in this preview.' : '');
+      setNotice(fields.warning, !imageView.active && preview.truncated ? 'Large diff. Counts reflect the lines shown in this preview.' : '');
       renderPatch();
-      fields.counts.hidden = !!preview.conflicts || preview.parsed.binary || !fields.raw.hidden;
+      fields.counts.hidden = imageView.active || !!preview.conflicts || preview.parsed.binary || !fields.raw.hidden;
     }
 
     function setLayout(next) {
@@ -1042,6 +1081,7 @@
     const host = window.orca;
     let requestState = null;
     const reviewPicker = fields['review-picker'];
+    const imageView = installImageView();
     const diffFind = installDiffFind();
     const reviewSearch = fields['review-search'];
     const reviewPageSize = 100;
@@ -1254,6 +1294,7 @@
       if (id && id === requestState?.id) return;
       requestState = null;
       preview = null;
+      imageView.reset();
       lineSet = null;
       diffFind.reset();
       gaps = [];

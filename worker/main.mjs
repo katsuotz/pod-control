@@ -12,6 +12,7 @@ import { registerCommitTools } from './commit-tools.mjs'
 import { createRepositoryLog } from './history.mjs'
 import { excludeLiteralConflictBlocks, parseConflictBlocks, replaceConflictBlock } from './conflicts.mjs'
 import { selectHunkLines } from './selected-hunk.mjs'
+import { IMAGE_CHUNK, imagePlan, imageSides, readImageBlob } from './image-preview.mjs'
 
 const SKIP_DIRS = new Set([
   'node_modules', 'vendor', 'dist', 'build', 'out', 'target', 'Pods', 'venv',
@@ -1103,16 +1104,23 @@ export default function activate(orca, showDiff = showDiffTab) {
       : await previewSource(selection, initial, prefetchAttributes)
     if (selectedPreview(id) !== previous) throw fail('unavailable', 'The selected file changed. Refresh the diff.')
     const existing = previewCache.get(id)
-    if (!verify && source.reusable && existing?.key === source.key) {
+    if (!verify && source.reusable && existing?.reusable && existing.key === source.key) {
       cachePreview(id, existing)
       return existing
     }
     if (previous === selection) dropPreview(id)
-    const patch = source.available ? await (selection.commit ? commitDiff(source.change, MAX_PREVIEW_SIZE + 1)
-      : diffText(source.change, MAX_PREVIEW_SIZE + 1)) : ''
+    const plan = source.available ? imagePlan(source.change) : null
+    const readingPatch = source.available && (!plan || plan.sourceDiff)
+      ? (selection.commit ? commitDiff(source.change, MAX_PREVIEW_SIZE + 1, Boolean(plan))
+        : diffText(source.change, MAX_PREVIEW_SIZE + 1, Boolean(plan)))
+      : null
+    const [patch, images] = await Promise.all([
+      plan?.sourceDiff ? readingPatch.catch(() => '') : readingPatch ?? '',
+      plan ? imageSides(git, source, plan) : null
+    ])
     const complete = patch.length <= MAX_PREVIEW_SIZE
     const [context, conflict] = await Promise.all([
-      complete ? previewContext(source, patch) : null,
+      complete ? previewContext(source, patch, Boolean(plan)) : null,
       previewConflicts(source)
     ])
     if (!selection.commit && source.available && (await previewSource(selection)).key !== source.key) {
@@ -1122,6 +1130,7 @@ export default function activate(orca, showDiff = showDiffTab) {
     if (selectedPreview(id) !== previous) throw fail('unavailable', 'The selected file changed. Refresh the diff.')
     const truncated = patch.length > MAX_DIFF
     const patchLength = truncated && complete ? patch.length : undefined
+    const image = images ? { before: images.before?.info ?? null, after: images.after?.info ?? null } : null
     const response = {
       ...source.change,
       text: patchPage(patch, 0),
@@ -1130,11 +1139,13 @@ export default function activate(orca, showDiff = showDiffTab) {
       ...(context ? { lineCount: context.lineCount } : {}),
       ...(complete && context && editableHunks(source, patch) ? { canEditHunks: true } : {}),
       ...(conflict ? { conflicts: conflict.blocks.map(({ start, end, eol, ...details }) => details) } : {}),
+      ...(image ? { image } : {}),
       revision: createHash('sha256').update(selection.token).update(source.key).update(patch)
-        .update(conflict?.text ?? '').digest('hex')
+        .update(conflict?.text ?? '').update(image ? JSON.stringify(image) : '').digest('hex')
     }
     const bytes = 2 * (patch.length + (context?.text.length ?? 0) + (conflict?.text.length ?? 0)) + 8 * (context?.offsets.length ?? 0)
-    const cached = { key: source.key, response, context, conflict, patch: complete ? patch : '', bytes }
+    const cached = { key: source.key, response, context, conflict, images, patch: complete ? patch : '', bytes,
+      reusable: !images?.before?.retry && !images?.after?.retry }
     if (selection.review) selection.revision = response.revision
     if (previous !== selection) previews.set(id, selection)
     cachePreview(id, cached)
@@ -1198,6 +1209,46 @@ export default function activate(orca, showDiff = showDiffTab) {
     }
     return read(previewRevision(id, revision))
   }
+
+  let readingImageBlob = Promise.resolve()
+  function imageBlobForPreview(id, revision, cached, image) {
+    if (image.buffer) return image.buffer
+    if (!image.loading) {
+      const request = readingImageBlob.then(async () => {
+        if (previewRevision(id, revision) !== cached) throw fail('unavailable', 'The diff changed. Refresh the diff.')
+        const blob = await readImageBlob(git, cached.response.repo, image)
+        if (previewRevision(id, revision) !== cached) throw fail('unavailable', 'The diff changed. Refresh the diff.')
+        if (blob && cached.bytes + blob.length <= MAX_PREVIEW_CACHE) {
+          dropPreview(id)
+          image.buffer = blob
+          cached.bytes += blob.length
+          cachePreview(id, cached)
+        }
+        return blob
+      })
+      image.loading = request.finally(() => { image.loading = null })
+      readingImageBlob = request.then(() => {}, () => {})
+    }
+    return image.loading
+  }
+
+  orca.panels.handle('scm.imageChunk', ({ id, revision, side, offset } = {}) => {
+    if (!['before', 'after'].includes(side) || !Number.isSafeInteger(offset) || offset < 0) {
+      throw fail('invalid_params', 'Invalid image chunk.')
+    }
+    return withPreviewRevision(id, revision, async cached => {
+      const image = cached.images?.[side]
+      if (!image || image.info.error) throw fail('unavailable', image?.info.error ?? 'This image side is unavailable.')
+      if (offset >= image.info.size) throw fail('invalid_params', 'Invalid image offset.')
+      const length = Math.min(IMAGE_CHUNK, image.info.size - offset)
+      const bytes = image.disk ? await readWorkingBytes(image.disk, offset, length)
+        : (await imageBlobForPreview(id, revision, cached, image))?.subarray(offset, offset + length)
+      if (!bytes || previewRevision(id, revision) !== cached) {
+        throw fail('unavailable', 'The image changed or could not be read. Refresh the diff.')
+      }
+      return { data: bytes.toString('base64') }
+    })
+  })
 
   async function updateConflictFile(id, selection, cached, replacement, markMutation) {
     const { disk, text } = cached.conflict

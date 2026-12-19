@@ -167,12 +167,32 @@
     }
     .hunk h2.continuous { height: 0; padding: 0; border: 0; overflow: hidden; }
     .hunk h2.actionable { display: flex; align-items: center; gap: 10px; padding-block: 3px; }
+    .hunk h2.actionable:empty { height: 32px; }
     .hunk .location { flex: 1; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
     .hunk-tools { display: flex; align-items: center; gap: 5px; font: 12px var(--orca-font-sans, system-ui, sans-serif); }
     .hunk-tools button { min-height: 24px; color: var(--fg); }
     .hunk-tools .discard { color: var(--remove); }
     .hunk-tools .confirm { background: #a62b37; color: white; }
     .hunk-tools .confirm:hover { background: #85202f; }
+    .hunk.selecting h2 { position: sticky; top: 0; z-index: 1; }
+    #columns:not([hidden]) + .patch .hunk h2 { top: var(--columns-height); }
+    .line.selected { box-shadow: inset 3px 0 var(--focus); background-image: linear-gradient(color-mix(in srgb, var(--focus) 14%, transparent) 0 100%); }
+    button.sign { align-self: start; padding: 0; min-height: 1.6em; font: inherit; border: 0; }
+    button.sign:hover, button.sign:focus-visible, button.sign[aria-pressed="true"] { background: var(--focus); color: HighlightText; }
+    .conflict { border-bottom: 1px solid var(--border); }
+    .conflict header, .conflict footer { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; padding: 6px 12px; font: 12px var(--orca-font-sans, system-ui, sans-serif); }
+    .conflict header { background: var(--chrome); }
+    .conflict strong { margin-right: auto; }
+    .conflict button { border-color: var(--border); }
+    .conflict .sides { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .conflict .sides > div { padding: 8px 14px; background: color-mix(in srgb, var(--add) 11%, var(--bg)); }
+    .conflict .sides > div + div { background: color-mix(in srgb, var(--focus) 10%, var(--bg)); border-left: 1px solid var(--border); }
+    .conflict pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: 4px 0; font: inherit; }
+    .conflict summary { cursor: pointer; }
+    .conflict details { padding: 6px 14px; color: var(--muted); }
+    .conflict textarea { display: block; width: 100%; resize: vertical; background: var(--bg); color: var(--fg); border: 1px solid var(--border); padding: 8px 14px; font: inherit; }
+    .conflict footer { justify-content: flex-end; }
+    @media (max-width: 560px) { .conflict .sides { grid-template-columns: minmax(0, 1fr); } }
     .gap {
       display: flex;
       align-items: center;
@@ -182,6 +202,7 @@
       font-family: var(--orca-font-sans, system-ui, sans-serif);
     }
     .gap button { border-radius: 0; padding-inline: 10px; min-height: 30px; }
+    .gap:empty { height: 32px; }
     .gap button:hover { background: var(--hover); color: var(--fg); }
     .gap .reveal { flex: 1; justify-content: flex-start; }
     .gap .arrows { min-width: 76px; display: flex; justify-content: center; border-right: 1px solid var(--border); }
@@ -322,6 +343,8 @@
   <script src="../file-icons.js"></script>
   <script src="./syntax/highlight.js"></script>
   <script src="./word-diff.js"></script>
+  <script src="./find.js"></script>
+  <script src="./conflicts.js"></script>
   <script>
     const fields = Object.fromEntries(Array.from(document.querySelectorAll('[id]'), (node) => [node.id, node]));
     const { viewer, patch } = fields;
@@ -334,6 +357,7 @@
     let gaps = [];
     let ranges;
     let fullView = false;
+    const eagerHunkLimit = 32;
 
     function parsePatch(text) {
       const hunks = [];
@@ -347,6 +371,7 @@
       let hunk;
       let oldNumber;
       let newNumber;
+      let bodyIndex;
       for (const sourceLine of lines) {
         const line = sourceLine.replace(/\r$/, '');
         const header = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?:.*)$/.exec(line);
@@ -356,6 +381,7 @@
           hunk = { header: line, lines: [], oldStart: oldNumber, newStart: newNumber,
             oldCount: Number(header[2] ?? 1), newCount: Number(header[4] ?? 1) };
           hunks.push(hunk);
+          bodyIndex = 0;
           continue;
         }
         if (line.startsWith('diff --git ')) hunk = undefined;
@@ -365,6 +391,7 @@
           continue;
         }
         const sign = line[0];
+        const offset = bodyIndex++;
         if (sign === '\\' && hunk.lines.length) hunk.lines.at(-1).noNewline = true;
         if (sign !== ' ' && sign !== '+' && sign !== '-') continue;
         if (sign === '+') added++;
@@ -372,7 +399,7 @@
         const oldLine = sign === '+' ? '' : oldNumber++;
         const newLine = sign === '-' ? '' : newNumber++;
         maxNumber = Math.max(maxNumber, oldLine || 0, newLine || 0);
-        hunk.lines.push({ sign, oldLine, newLine, code: line.slice(1) });
+        hunk.lines.push({ sign, oldLine, newLine, code: line.slice(1), offset, hunkIndex: hunks.length - 1 });
       }
       return { hunks, added, removed, metadata, binary, digits: Math.max(2, String(maxNumber).length) };
     }
@@ -422,7 +449,15 @@
       if (side !== 'before') cell.append(element('span', 'number', line.newLine));
       const code = element('span', 'code', line.code);
       if (line.pair) code.pair = line.pair;
-      cell.append(element('span', 'sign', line.sign), code);
+      const selectable = tone && preview.canEditHunks && !preview.commit && !preview.truncated;
+      const sign = element(selectable ? 'button' : 'span', 'sign', line.sign);
+      if (selectable) {
+        sign.dataset.offset = line.offset;
+        sign.title = 'Select ' + (line.sign === '+' ? 'added line ' + line.newLine : 'removed line ' + line.oldLine) + ' · Shift-click for a range';
+        sign.setAttribute('aria-label', sign.title);
+        markSelected(cell, sign, lineSet?.index === line.hunkIndex && lineSet.lines.has(line.offset));
+      }
+      cell.append(sign, code);
       if (line.noNewline) cell.append(element('span', 'line-note', 'No newline at end of file'));
       return cell;
     }
@@ -442,7 +477,7 @@
     function updateNavigation(index) {
       hunkIndex = index;
       fields.position.textContent = `${index + 1} / ${headings.length}`;
-      fields.position.setAttribute('aria-label', `Hunk ${index + 1} of ${headings.length}`);
+      fields.position.setAttribute('aria-label', (preview.conflicts ? 'Conflict ' : 'Hunk ') + fields.position.textContent);
       fields.previous.disabled = index <= 0;
       fields.next.disabled = index >= headings.length - 1;
     }
@@ -459,7 +494,7 @@
       let high = headings.length - 1;
       while (low < high) {
         const middle = Math.ceil((low + high) / 2);
-        if (headings[middle].offsetTop <= top) low = middle;
+        if (headings[middle].parentElement.offsetTop <= top) low = middle;
         else high = middle - 1;
       }
       if (hunkIndex !== low) updateNavigation(low);
@@ -468,7 +503,7 @@
     function jumpTo(index) {
       const heading = headings[index];
       if (!heading) return;
-      viewer.scrollTop = heading.offsetTop - columnHeight();
+      viewer.scrollTop = heading.parentElement.offsetTop - columnHeight();
       jumpPosition = viewer.scrollTop;
       updateNavigation(index);
     }
@@ -580,14 +615,14 @@
     // Reserve space for offscreen blocks, then retain their measured height when they leave view.
     function observeRanges() {
       return new IntersectionObserver(entries => {
-        for (const { target, isIntersecting } of entries) {
-          if (!target.isConnected) continue;
+        for (const { target, isIntersecting, boundingClientRect } of entries) {
+          if (!target.isConnected || !target.load) continue;
           target.inRange = isIntersecting;
           if (isIntersecting) target.load();
           else if (target.childElementCount) {
             syntaxObserver.unobserve(target);
             target.classList.remove('uncolored');
-            target.style.height = target.getBoundingClientRect().height + 'px';
+            target.style.height = boundingClientRect.height + 'px';
             target.replaceChildren();
           }
         }
@@ -599,6 +634,7 @@
       for (let offset = 0; offset < length; offset += 96) {
         const count = Math.min(96, length - offset);
         const block = element('div', 'range');
+        block.dataset.rangeOffset = offset;
         block.style.height = count * 1.6 + 'em';
         let loading = false;
         block.load = async () => {
@@ -641,6 +677,16 @@
       });
     }
 
+    function mountControls(node, build) {
+      if (preview.parsed.hunks.length <= eagerHunkLimit) return build();
+      node.load = () => {
+        ranges.unobserve(node);
+        delete node.load;
+        build();
+      };
+      ranges.observe(node);
+    }
+
     function appendGap(parent, index) {
       const gap = gaps[index];
       if (!gap?.count) return;
@@ -648,6 +694,13 @@
       if (!left) return appendContext(parent, gap, 0, gap.count);
       appendContext(parent, gap, 0, gap.top);
       const bar = element('div', 'gap');
+      gap.bar = bar;
+      mountControls(bar, () => fillGap(bar, gap, index, left));
+      parent.append(bar);
+      appendContext(parent, gap, gap.count - gap.bottom, gap.bottom);
+    }
+
+    function fillGap(bar, gap, index, left) {
       const arrows = element('span', 'arrows');
       const step = Math.min(20, left);
       function reveal(side, amount) {
@@ -656,6 +709,7 @@
         renderPatch();
         const anchor = gap.bar;
         if (anchor?.isConnected) {
+          anchor.load?.();
           if (side === 'bottom') viewer.scrollTop += anchor.getBoundingClientRect().top - top;
           anchor.querySelector('.' + side)?.focus({ preventScroll: true });
         } else {
@@ -675,23 +729,20 @@
       const all = element('button', 'reveal', left.toLocaleString() + ' unchanged ' + (left === 1 ? 'line' : 'lines'));
       all.title = 'Show all lines in this section';
       all.onclick = () => reveal('top', left);
-      gap.bar = bar;
       bar.append(arrows, all);
-      parent.append(bar);
-      appendContext(parent, gap, gap.count - gap.bottom, gap.bottom);
     }
 
     function showContext(expanded) {
       fullView = expanded;
       const index = hunkIndex;
-      const oldTop = headings[index]?.getBoundingClientRect().top ?? 0;
+      const oldTop = headings[index]?.parentElement.getBoundingClientRect().top ?? 0;
       for (const gap of gaps) {
         gap.top = expanded ? gap.count : 0;
         gap.bottom = 0;
       }
       renderPatch();
       if (headings[index]) {
-        const anchor = headings[index].getBoundingClientRect().top;
+        const anchor = headings[index].parentElement.getBoundingClientRect().top;
         const origin = viewer.getBoundingClientRect().top + columnHeight();
         viewer.scrollTop += anchor - (oldTop < origin - viewer.clientHeight ? origin : oldTop);
         syncNavigation();
@@ -737,6 +788,50 @@
     }
 
     let applyingHunk = false;
+    let lineSet = null;
+
+    function markSelected(cell, button, selected) {
+      if (button.ariaPressed === String(selected)) return;
+      cell.classList.toggle('selected', selected);
+      button.setAttribute('aria-pressed', String(selected));
+      const sign = selected ? '✓' : cell.classList.contains('add') ? '+' : '-';
+      if (button.textContent !== sign) button.textContent = sign;
+    }
+
+    function updateSelection(index) {
+      const section = headings[index]?.parentElement;
+      if (!section) return;
+      const selected = lineSet?.index === index ? lineSet.lines : null;
+      section.classList.toggle('selecting', !!selected);
+      for (const button of section.querySelectorAll('button.sign')) {
+        markSelected(button.parentElement, button, !!selected?.has(Number(button.dataset.offset)));
+      }
+      section.querySelector('.hunk-tools')?.resetActions();
+    }
+
+    patch.addEventListener('click', event => {
+      const button = event.target.closest('button.sign');
+      if (!button || applyingHunk) return;
+      const index = Number(button.closest('.hunk').dataset.hunkIndex);
+      const offset = Number(button.dataset.offset);
+      if (lineSet?.index !== index) {
+        const previous = lineSet?.index;
+        lineSet = { index, lines: new Set(), anchor: offset };
+        if (previous !== undefined) updateSelection(previous);
+      }
+      const { lines, anchor } = lineSet;
+      if (event.shiftKey) {
+        for (const line of preview.parsed.hunks[index].lines) {
+          if (line.sign !== ' ' && line.offset >= Math.min(anchor, offset) && line.offset <= Math.max(anchor, offset)) lines.add(line.offset);
+        }
+      } else {
+        if (lines.has(offset)) lines.delete(offset);
+        else lines.add(offset);
+        lineSet.anchor = offset;
+      }
+      if (!lines.size) lineSet = null;
+      updateSelection(index);
+    });
 
     function hunkTools(index) {
       const selection = preview;
@@ -744,6 +839,12 @@
       const tools = element('div', 'hunk-tools');
       const stage = element('button', '', selection.staged ? 'Unstage hunk' : 'Stage hunk');
       const discard = element('button', 'discard', 'Discard');
+      const clear = element('button', '', 'Clear');
+      clear.onclick = () => {
+        lineSet = null;
+        updateSelection(index);
+        stage.focus({ preventScroll: true });
+      };
       stage.disabled = discard.disabled = applyingHunk;
       stage.onclick = () => apply(selection.staged ? 'unstage' : 'stage');
       discard.title = 'Discard this hunk…';
@@ -758,16 +859,21 @@
       };
       function reset() {
         tools.onkeydown = null;
+        const count = lineSet?.index === index ? lineSet.lines.size : 0;
+        stage.textContent = (selection.staged ? 'Unstage ' : 'Stage ') + (count ? count + (count === 1 ? ' line' : ' lines') : 'hunk');
         tools.replaceChildren(stage);
-        if (!selection.staged) tools.append(discard);
+        if (count) tools.append(clear);
+        else if (!selection.staged) tools.append(discard);
       }
+      tools.resetActions = reset;
       async function apply(action) {
         if (applyingHunk || selection !== preview || state !== requestState || !tools.isConnected) return;
         applyingHunk = true;
         reset();
         for (const button of patch.querySelectorAll('.hunk-tools button')) button.disabled = true;
         try {
-          await host.plugin.request('scm.hunk', { id: state.id, revision: selection.revision, index, action });
+          const lines = lineSet?.index === index ? [...lineSet.lines].sort((a, b) => a - b) : undefined;
+          await host.plugin.request('scm.hunk', { id: state.id, revision: selection.revision, index, action, ...(lines && { lines }) });
           if (selection === preview) await refresh(state, true);
         } catch (error) {
           if (selection === preview) {
@@ -784,6 +890,11 @@
     }
 
     function renderPatch() {
+      drawPatch();
+      diffFind.rendered();
+    }
+
+    function drawPatch() {
       const parsed = preview?.parsed;
       const hasHunks = !!parsed?.hunks.length;
       syntaxObserver.disconnect();
@@ -793,11 +904,16 @@
       const hasHidden = gaps.some(gap => gap.top + gap.bottom < gap.count);
       const expanded = gaps.some(gap => gap.top || gap.bottom);
       if (expanded && !hasHidden) fullView = true;
-      fields.expand.hidden = !hasHidden && !(preview?.truncated && preview.patchLength);
+      fields.expand.hidden = (!hasHidden && !(preview?.truncated && preview.patchLength));
       fields.collapse.hidden = !expanded;
       headings = [];
       jumpPosition = null;
       fields.navigation.hidden = !hasHunks;
+      const unit = preview?.conflicts ? 'conflict' : 'hunk';
+      for (const [button, direction, key] of [[fields.previous, 'Previous', 'Shift+F7'], [fields.next, 'Next', 'F7']]) {
+        button.setAttribute('aria-label', direction + ' ' + unit);
+        button.title = direction + ' ' + unit + ' (' + key + ')';
+      }
       fields.layout.hidden = !hasHunks;
       fields.columns.hidden = !hasHunks || layout !== 'split';
       patch.hidden = !hasHunks;
@@ -810,6 +926,10 @@
         patch.replaceChildren();
         hunkIndex = 0;
         if (!preview) return;
+        if (preview.conflicts) {
+          renderConflicts(preview, requestState);
+          return;
+        }
         if (parsed.binary) emptyState('Binary file changed', 'Git has no line-by-line preview for this file.');
         else if (preview.orig) emptyState('No text changes', 'The file path changed.');
         else if (parsed.metadata.length) emptyState('No text changes', parsed.metadata.join(' · '));
@@ -828,20 +948,27 @@
         last ? String(last.oldStart + last.count - 1).length : 0));
       const fragment = document.createDocumentFragment();
       const split = layout === 'split';
+      const virtualize = parsed.hunks.length > eagerHunkLimit ||
+        parsed.hunks.reduce((total, hunk) => total + hunk.lines.length, 0) > 256;
       for (const [index, hunk] of parsed.hunks.entries()) {
         appendGap(fragment, index);
         const section = element('section', 'hunk');
-        const heading = element('h2', expanded && !hasHidden ? 'continuous' : '', hunk.header);
+        section.dataset.hunkIndex = index;
+        section.classList.toggle('selecting', lineSet?.index === index);
+        const heading = element('h2', expanded && !hasHidden ? 'continuous' : '');
         if (preview.canEditHunks && !preview.commit && !preview.truncated) {
           heading.className = 'actionable';
-          const location = element('span', 'location', hunk.header);
-          location.title = hunk.header;
-          heading.replaceChildren(location, hunkTools(index));
-        }
+          mountControls(heading, () => {
+            const location = element('span', 'location', hunk.header);
+            location.title = hunk.header;
+            heading.append(location, hunkTools(index));
+          });
+        } else heading.textContent = hunk.header;
         headings.push(heading);
         section.append(heading);
         const rows = hunkRows(hunk.lines, split);
-        if (rows.length > 128) {
+        section.diffFindRows = rows;
+        if (rows.length > 128 || (virtualize && (index > 1 || rows.length > 24))) {
           appendBlocks(section, rows.length, (start, count) => rows.slice(start, start + count));
         } else {
           for (const row of rows) section.append(renderRow(row, split));
@@ -863,7 +990,8 @@
       const top = sameFile(next) ? viewer.scrollTop : 0;
       if (!sameFile(next)) fullView = false;
       if (fields.error.dataset.operation !== 'settings') setNotice(fields.error, '');
-      preview = { ...next, parsed: parsePatch(next.text) };
+      lineSet = null;
+      preview = { ...next, parsed: parsePatch(next.conflicts ? '' : next.text) };
       gaps = next.truncated ? [] : hiddenRanges(preview.parsed, next.lineCount);
       if (fullView) for (const gap of gaps) gap.top = gap.count;
       const path = next.path.split('/');
@@ -875,7 +1003,7 @@
       fields['file-path'].title = caption;
       fields['file-path'].hidden = !caption;
       fields['file-name'].title = next.path;
-      fields.stage.textContent = next.review ? statusLabel[next.status] ?? next.status
+      fields.stage.textContent = next.conflicts ? 'Unmerged' : next.review ? statusLabel[next.status] ?? next.status
         : next.base ? `${next.base.slice(0, 8)} → ${next.commit.slice(0, 8)}`
         : next.commit ? next.commit.slice(0, 8)
         : next.untracked ? 'Untracked' : next.staged ? 'Staged' : 'Unstaged';
@@ -890,26 +1018,31 @@
       fields.adds.textContent = `+${preview.parsed.added}`;
       fields.removes.textContent = `−${preview.parsed.removed}`;
       fields.counts.setAttribute('aria-label', `${preview.parsed.added} added, ${preview.parsed.removed} removed`);
-      setNotice(fields.warning, next.truncated ? 'Large diff. Counts reflect the lines shown in this preview.' : '');
-      renderPatch();
-      fields.counts.hidden = preview.parsed.binary || !fields.raw.hidden;
+      renderView();
       viewer.scrollTop = top;
       syncNavigation();
+    }
+
+    function renderView() {
+      setNotice(fields.warning, preview.truncated ? 'Large diff. Counts reflect the lines shown in this preview.' : '');
+      renderPatch();
+      fields.counts.hidden = !!preview.conflicts || preview.parsed.binary || !fields.raw.hidden;
     }
 
     function setLayout(next) {
       if (next === layout || !headings.length) return;
       const index = hunkIndex;
-      const offset = viewer.scrollTop - headings[index].offsetTop + columnHeight();
+      const offset = viewer.scrollTop - headings[index].parentElement.offsetTop + columnHeight();
       layout = next;
       renderPatch();
-      viewer.scrollTop = headings[index].offsetTop - columnHeight() + offset;
+      viewer.scrollTop = headings[index].parentElement.offsetTop - columnHeight() + offset;
       syncNavigation();
     }
 
     const host = window.orca;
     let requestState = null;
     const reviewPicker = fields['review-picker'];
+    const diffFind = installDiffFind();
     const reviewSearch = fields['review-search'];
     const reviewPageSize = 100;
     let reviewPage = 0;
@@ -1087,6 +1220,11 @@
         const result = await host.plugin.request('scm.preview', params);
         if (state !== requestState) return;
         if (!result.unchanged) {
+          if (preview?.conflicts && patch.querySelector('.conflict textarea')) {
+            fields.error.dataset.operation = 'conflict';
+            setNotice(fields.error, 'The file changed while editing. Copy your draft, then cancel to reload the latest version.');
+            return;
+          }
           const next = fullView && sameFile(result) && result.truncated && result.patchLength
             ? await completePatch(result, state) : result;
           if (next && state === requestState) {
@@ -1116,6 +1254,8 @@
       if (id && id === requestState?.id) return;
       requestState = null;
       preview = null;
+      lineSet = null;
+      diffFind.reset();
       gaps = [];
       if (reviewPicker.open) reviewPicker.close();
       reviewMatches = [];

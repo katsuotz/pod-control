@@ -31,7 +31,9 @@ orca plugin open local.workspace-changes --panel scm
 
 - **Find a file.** Filter by repository or path. Switch between a flat list and a folder tree using the sidebar toolbar. Orca remembers your choice.
 - **Read a diff.** Choose **Split** or **Unified**. Highlights show exactly which text changed within a line. Expand a gap for more context or choose **Show full file** to read the surrounding code in the diff.
-- **Stage part of a file.** Use **Stage hunk** or **Unstage hunk** above a block of changes. For unstaged changes, **Discard** asks for confirmation before permanently removing that block. Hunk actions require a complete text diff for a modified, tracked file.
+- **Stage selected lines.** Click the `+` or `−` beside a change. Shift-click another sign to select a range in the same hunk. Select both the removed and added lines to stage a replacement together. Use the button above the hunk to stage or unstage the selection.
+- **Stage a whole hunk.** With no lines selected, use **Stage hunk** or **Unstage hunk**. **Discard** asks for confirmation before removing an unstaged hunk. These actions require a complete text diff for a modified, tracked file.
+- **Resolve conflicts.** Open a text file under **Merge Changes**. For each conflict, accept the current side, the incoming side, or both. Choose **Edit Result** to write your own resolution. Each choice updates the working file. Stage it separately after reviewing the result.
 
 ## Explore commit history
 
@@ -48,7 +50,9 @@ The **Commits** pane follows the repository you select. Click a file or focus a 
 | Shortcut | Action |
 | --- | --- |
 | `Alt+↓` / `Alt+↑` | Next / previous visible changed file |
-| `F7` / `Shift+F7` | Next / previous hunk in the diff |
+| `Ctrl+F` | Search diff hunks, including offscreen changes |
+| `Enter` / `Shift+Enter` | Next / previous result in diff search |
+| `F7` / `Shift+F7` | Next / previous hunk or conflict |
 | `Esc` | Cancel a focused discard confirmation |
 
 ## Settings and local files

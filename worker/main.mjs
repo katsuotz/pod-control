@@ -5,11 +5,13 @@
 // repository-relative paths and names that are checked against git itself.
 import { execFile, spawn } from 'node:child_process'
 import { promisify } from 'node:util'
-import { access, appendFile, constants, lstat, mkdir, open, readFile, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises'
+import { access, appendFile, constants, lstat, mkdir, open, readFile, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { createHash, randomUUID } from 'node:crypto'
 import path from 'node:path'
 import { registerCommitTools } from './commit-tools.mjs'
 import { createRepositoryLog } from './history.mjs'
+import { excludeLiteralConflictBlocks, parseConflictBlocks, replaceConflictBlock } from './conflicts.mjs'
+import { selectHunkLines } from './selected-hunk.mjs'
 
 const SKIP_DIRS = new Set([
   'node_modules', 'vendor', 'dist', 'build', 'out', 'target', 'Pods', 'venv',
@@ -32,7 +34,7 @@ function fail(code, message) {
 }
 const exists = (p) => access(p).then(() => true, () => false)
 
-export function git(cwd, args, { timeoutMs = 30_000, input, maxOutput = MAX_DIFF * 2, onStdout } = {}) {
+export function git(cwd, args, { timeoutMs = 30_000, input, maxOutput = MAX_DIFF * 2, onStdout, binary = false } = {}) {
   const env = {
     ...process.env,
     GIT_TERMINAL_PROMPT: '0', // fail instead of hanging on a credential prompt nobody can see
@@ -53,17 +55,24 @@ export function git(cwd, args, { timeoutMs = 30_000, input, maxOutput = MAX_DIFF
     child.stdin.on('error', () => {}) // git may exit before reading it all
     child.stdin.end(input)
     let stdout = ''
+    const chunks = []
+    let size = 0
     let stderr = ''
     let satisfied = false
     const timer = setTimeout(() => child.kill(), timeoutMs)
-    child.stdout.setEncoding('utf8').on('data', (c) => {
+    if (!binary) child.stdout.setEncoding('utf8')
+    child.stdout.on('data', (c) => {
       if (satisfied) return
       if (onStdout?.(c) === false) {
         satisfied = true
         child.kill()
         return
       }
-      if (stdout.length < maxOutput) stdout += c.slice(0, maxOutput - stdout.length)
+      if (binary && size < maxOutput) {
+        const chunk = c.subarray(0, maxOutput - size)
+        chunks.push(chunk)
+        size += chunk.length
+      } else if (!binary && stdout.length < maxOutput) stdout += c.slice(0, maxOutput - stdout.length)
     })
     child.stderr.on('data', (c) => { if (stderr.length < 100_000) stderr += c })
     child.on('error', (error) => {
@@ -72,7 +81,7 @@ export function git(cwd, args, { timeoutMs = 30_000, input, maxOutput = MAX_DIFF
     })
     child.on('close', (code) => {
       clearTimeout(timer)
-      resolve({ code: satisfied ? 0 : code, stdout, stderr })
+      resolve({ code: satisfied ? 0 : code, stdout: binary ? Buffer.concat(chunks, size) : stdout, stderr })
     })
   })
 }
@@ -109,10 +118,17 @@ export function parseStatus(out, { includeIndex = false } = {}) {
     const p = parts.slice(type === '1' ? 8 : type === '2' ? 9 : 10).join(' ')
     const orig = type === '2' ? recs[++i] : undefined
     if (type === 'u') {
-      r.conflicts.push({ path: p, status: '!' })
+      const conflictOids = includeIndex
+        ? parts.slice(7, 10).filter((_, index) => /^100(?:644|755)$/.test(parts[3 + index]))
+        : undefined
+      r.conflicts.push({ path: p, status: '!', ...(conflictOids ? { conflictOids } : {}) })
       continue
     }
-    const extra = includeIndex ? { index: { mode: parts[4], oid: parts[7] }, modes: parts.slice(3, 6) } : {}
+    const extra = includeIndex ? {
+      head: { mode: parts[3], oid: parts[6] },
+      index: { mode: parts[4], oid: parts[7] },
+      modes: parts.slice(3, 6)
+    } : {}
     if (xy[0] !== '.') r.staged.push({
       path: p, status: xy[0], ...(orig ? { orig } : {}),
       ...extra
@@ -262,7 +278,7 @@ export function safeRelPath(repo, p) {
   return abs.startsWith(repo + path.sep)
 }
 
-const fileKey = ({ dev, ino, mode, size, mtimeNs, ctimeNs }) => [dev, ino, mode, size, mtimeNs, ctimeNs].join(':')
+const fileKey = ({ dev, ino, mode, size, mtimeNs, ctimeNs, nlink }) => [dev, ino, mode, size, mtimeNs, ctimeNs, nlink].join(':')
 
 async function existingPath(lookup) {
   try {
@@ -292,7 +308,7 @@ async function workingFile(repo, file) {
   return { absolute, info, key: fileKey(info) }
 }
 
-async function readWorkingFile({ absolute, info, key }) {
+async function readWorkingBytes({ absolute, key }, start, length) {
   const flags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0)
   const handle = await open(absolute, flags).catch(() => null)
   if (!handle) return null
@@ -300,19 +316,28 @@ async function readWorkingFile({ absolute, info, key }) {
     const canonical = await realpath(absolute).catch(() => null)
     if (!canonical || path.relative(absolute, canonical) !== '' ||
       fileKey(await handle.stat({ bigint: true })) !== key) return null
-    const buffer = Buffer.alloc(Number(info.size))
+    const buffer = Buffer.alloc(length)
     let offset = 0
     while (offset < buffer.length) {
-      const { bytesRead } = await handle.read(buffer, offset, buffer.length - offset, offset)
+      const { bytesRead } = await handle.read(buffer, offset, buffer.length - offset, start + offset)
       if (bytesRead === 0) return null
       offset += bytesRead
     }
     if (fileKey(await handle.stat({ bigint: true })) !== key) return null
-    return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(buffer)
+    return buffer
   } catch {
     return null
   } finally {
     await handle.close()
+  }
+}
+
+async function readWorkingFile(file) {
+  const bytes = await readWorkingBytes(file, 0, Number(file.info.size))
+  try {
+    return bytes ? new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes) : null
+  } catch {
+    return null
   }
 }
 
@@ -961,14 +986,18 @@ export default function activate(orca, showDiff = showDiffTab) {
     previewCacheBytes += cached.bytes
   }
 
-  async function previewSource(selection, initial) {
+  async function previewSource(selection, initial, prefetchAttributes = false) {
     const { repo, file, staged, orig } = selection
-    const { entry, status } = initial ?? await currentChange(repo, file, staged, orig)
-    const { index, modes, ...details } = entry ?? {}
+    const readAttributes = () => git(repo, ['check-attr', '-z', '--all', '--', file])
+    const [{ entry, status }, prefetched] = await Promise.all([
+      initial ?? currentChange(repo, file, staged, orig),
+      prefetchAttributes ? readAttributes() : null
+    ])
+    const { head, index, modes, conflictOids, ...details } = entry ?? {}
     const fromDisk = !!entry && !staged && entry.status !== 'D'
     const [disk, attributeResult] = await Promise.all([
       fromDisk ? workingFile(repo, file) : null,
-      entry && !entry.untracked ? git(repo, ['check-attr', '-z', '--all', '--', file]) : null
+      entry && !entry.untracked ? prefetched ?? readAttributes() : null
     ])
     const attributes = attributeResult?.code === 0 ? attributeResult.stdout : null
     return {
@@ -976,22 +1005,25 @@ export default function activate(orca, showDiff = showDiffTab) {
       available: !!entry,
       reusable: !fromDisk || !!disk,
       key: JSON.stringify([status, disk?.key, attributes]),
+      head,
       index,
       modes,
+      conflictOids,
       disk,
       attributes
     }
   }
 
-  async function previewContext({ change, index, disk, attributes }, patch) {
+  async function previewContext({ change, index, disk, attributes }, patch, localOnly = false) {
     if (!patch || change.status === '!' || change.status === 'T' ||
       /^(?:Binary files .+ differ|GIT binary patch)$/m.test(patch)) return null
     if (change.status === 'D') return /^deleted file mode 100(?:644|755)$/m.test(patch) ? indexLines('') : null
     if (change.commit) {
-      const tree = await git(change.repo, ['--literal-pathspecs', 'ls-tree', '-z', '--format=%(objectmode) %(objecttype) %(objectname)',
+      const tree = await git(change.repo, [...(localOnly ? ['--no-lazy-fetch'] : []),
+        '--literal-pathspecs', 'ls-tree', '-z', '--format=%(objectmode) %(objecttype) %(objectname)',
         change.commit, '--', change.path])
       const blob = /^100(?:644|755) blob ([0-9a-f]{40,64})\0$/.exec(tree.stdout)?.[1]
-      return tree.code === 0 && blob ? blobContext(change.repo, blob) : null
+      return tree.code === 0 && blob ? blobContext(change.repo, blob, localOnly) : null
     }
     if (change.staged && !/^100(?:644|755)$/.test(index?.mode)) return null
     if (!change.staged && (!disk || disk.info.size > MAX_PREVIEW_SIZE)) return null
@@ -1004,20 +1036,71 @@ export default function activate(orca, showDiff = showDiffTab) {
       if (!change.staged && value !== 'unset' && ['filter', 'ident', 'working-tree-encoding'].includes(name)) return null
     }
     if (!change.staged) return indexLines(await readWorkingFile(disk))
-    return blobContext(change.repo, index.oid)
+    return blobContext(change.repo, index.oid, localOnly)
   }
 
-  async function blobContext(repo, oid) {
-    const { code, stdout } = await git(repo, ['cat-file', 'blob', oid], { maxOutput: MAX_PREVIEW_SIZE + 1 })
+  async function blobContext(repo, oid, localOnly) {
+    const { code, stdout } = await git(repo, [...(localOnly ? ['--no-lazy-fetch'] : []), 'cat-file', 'blob', oid],
+      { maxOutput: MAX_PREVIEW_SIZE + 1 })
     return code === 0 && stdout.length <= MAX_PREVIEW_SIZE ? indexLines(stdout) : null
+  }
+
+  async function conflictStages(repo, conflictOids) {
+    const oids = [...new Set(conflictOids)]
+    if (!oids.length) return []
+    const maxOutput = oids.length * (MAX_PREVIEW_SIZE + 100)
+    const { code, stdout } = await git(repo, ['--no-lazy-fetch', '--no-replace-objects', 'cat-file', '--batch'], {
+      input: oids.join('\n') + '\n', maxOutput: maxOutput + 1
+    })
+    if (code !== 0 || stdout.length > maxOutput) return null
+    const data = Buffer.from(stdout)
+    const stages = []
+    let offset = 0
+    for (const oid of oids) {
+      const headerEnd = data.indexOf(10, offset)
+      if (headerEnd < 0) return null
+      const [name, type, sizeText] = data.toString('utf8', offset, headerEnd).split(' ')
+      const size = Number(sizeText)
+      if (name !== oid || type !== 'blob' || !Number.isSafeInteger(size) || size < 0 || size > MAX_PREVIEW_SIZE) return null
+      const start = headerEnd + 1
+      const end = start + size
+      if (data[end] !== 10) return null
+      stages.push(data.toString('utf8', start, end))
+      offset = end + 1
+    }
+    return offset === data.length ? stages : null
+  }
+
+  async function previewConflicts({ change, disk, attributes, conflictOids }) {
+    if (change.status !== '!' || !disk || disk.info.nlink > 1n || attributes == null || disk.info.size > MAX_PREVIEW_SIZE) return null
+    const fields = attributes.split('\0')
+    let markerSize = 7
+    for (let i = 1; i < fields.length; i += 3) {
+      const name = fields[i]
+      const value = fields[i + 1]
+      if (name === 'diff' && value === 'unset') return null
+      if (value !== 'unset' && ['filter', 'ident', 'working-tree-encoding'].includes(name)) return null
+      if (name === 'conflict-marker-size' && /^\d+$/.test(value)) {
+        const configured = Number(value)
+        if (Number.isSafeInteger(configured) && configured > 0) markerSize = configured
+      }
+    }
+    const text = await readWorkingFile(disk)
+    const blocks = text == null ? null : parseConflictBlocks(text, markerSize)
+    if (!blocks) return null
+    if (!blocks.length) return { disk, text, blocks }
+    const stages = await conflictStages(change.repo, conflictOids)
+    return stages ? { disk, text, blocks: excludeLiteralConflictBlocks(text, blocks, stages, markerSize) } : null
   }
 
   async function refreshPreview(id, selection, { verify = false, previous = selection } = {}) {
     const initial = verify ? undefined : selection.initial
     selection.initial = undefined
+    const displayed = !verify && !initial ? previewCache.get(id)?.response : null
+    const prefetchAttributes = Boolean(displayed?.status && !displayed.untracked)
     const source = selection.commit ? { change: selection.change, available: true, reusable: true,
       key: JSON.stringify([selection.change.base, selection.commit, selection.file]) }
-      : await previewSource(selection, initial)
+      : await previewSource(selection, initial, prefetchAttributes)
     if (selectedPreview(id) !== previous) throw fail('unavailable', 'The selected file changed. Refresh the diff.')
     const existing = previewCache.get(id)
     if (!verify && source.reusable && existing?.key === source.key) {
@@ -1028,7 +1111,10 @@ export default function activate(orca, showDiff = showDiffTab) {
     const patch = source.available ? await (selection.commit ? commitDiff(source.change, MAX_PREVIEW_SIZE + 1)
       : diffText(source.change, MAX_PREVIEW_SIZE + 1)) : ''
     const complete = patch.length <= MAX_PREVIEW_SIZE
-    const context = complete ? await previewContext(source, patch) : null
+    const [context, conflict] = await Promise.all([
+      complete ? previewContext(source, patch) : null,
+      previewConflicts(source)
+    ])
     if (!selection.commit && source.available && (await previewSource(selection)).key !== source.key) {
       if (initial) return refreshPreview(id, selection)
       throw fail('unavailable', 'The file changed while reading the diff. Refresh the diff.')
@@ -1043,10 +1129,12 @@ export default function activate(orca, showDiff = showDiffTab) {
       ...(patchLength ? { patchLength } : {}),
       ...(context ? { lineCount: context.lineCount } : {}),
       ...(complete && context && editableHunks(source, patch) ? { canEditHunks: true } : {}),
-      revision: createHash('sha256').update(selection.token).update(source.key).update(patch).digest('hex')
+      ...(conflict ? { conflicts: conflict.blocks.map(({ start, end, eol, ...details }) => details) } : {}),
+      revision: createHash('sha256').update(selection.token).update(source.key).update(patch)
+        .update(conflict?.text ?? '').digest('hex')
     }
-    const bytes = 2 * (patch.length + (context?.text.length ?? 0)) + 8 * (context?.offsets.length ?? 0)
-    const cached = { key: source.key, response, context, patch: complete ? patch : '', bytes }
+    const bytes = 2 * (patch.length + (context?.text.length ?? 0) + (conflict?.text.length ?? 0)) + 8 * (context?.offsets.length ?? 0)
+    const cached = { key: source.key, response, context, conflict, patch: complete ? patch : '', bytes }
     if (selection.review) selection.revision = response.revision
     if (previous !== selection) previews.set(id, selection)
     cachePreview(id, cached)
@@ -1111,6 +1199,53 @@ export default function activate(orca, showDiff = showDiffTab) {
     return read(previewRevision(id, revision))
   }
 
+  async function updateConflictFile(id, selection, cached, replacement, markMutation) {
+    const { disk, text } = cached.conflict
+    const { absolute } = disk
+    const temporary = path.join(path.dirname(absolute), `.orca-conflict-${randomUUID()}.tmp`)
+    await checkDiffPath(selection.repo, selection.file)
+    const handle = await open(temporary, 'wx', 0o600)
+    let replaced = false
+    try {
+      try {
+        await handle.writeFile(replacement)
+        await handle.chmod(Number(disk.info.mode & 0o777n))
+      } finally {
+        await handle.close()
+      }
+      const current = await previewSource(selection)
+      if (current.key !== cached.key || !current.disk || current.disk.info.nlink > 1n || await readWorkingFile(current.disk) !== text ||
+        selectedPreview(id) !== selection) {
+        throw fail('conflict', 'The conflict changed. Refresh the diff.')
+      }
+      markMutation()
+      await rename(temporary, absolute)
+      replaced = true
+    } finally {
+      if (!replaced) await rm(temporary, { force: true })
+    }
+  }
+
+  orca.panels.handle('scm.resolveConflict', async ({ id, revision, index, choice, text } = {}) => {
+    if (!Number.isSafeInteger(index) || index < 0 || !['current', 'incoming', 'both', 'manual'].includes(choice) ||
+      (choice === 'manual' && (typeof text !== 'string' || text.length > MAX_PREVIEW_SIZE || text.includes('\0')))) {
+      throw fail('invalid_params', 'Invalid conflict resolution.')
+    }
+    const selection = selectedPreview(id)
+    const cached = previewRevision(id, revision)
+    if (!cached.conflict?.blocks[index]) throw fail('invalid_params', 'Invalid conflict block.')
+    return runAction(selection.repo, 'resolveConflict', async (_, markMutation) => {
+      await selection.pending
+      if (selectedPreview(id) !== selection) throw fail('conflict', 'The selected file changed. Refresh the diff.')
+      const { blocks, text: contents } = cached.conflict
+      const replacement = replaceConflictBlock(contents, blocks[index], choice, text)
+      if (Buffer.byteLength(replacement) > MAX_PREVIEW_SIZE) throw fail('invalid_params', 'The resolved file is too large.')
+      await updateConflictFile(id, selection, cached, replacement, markMutation)
+      dropPreview(id)
+      orca.panels.post('scm.changed', { id })
+    })
+  })
+
   function editableHunks({ change, modes, disk }, patch) {
     if (change.commit || change.status !== 'M' || change.orig || patch.length > MAX_PREVIEW_SIZE ||
       patch.includes('\uFFFD') || patch.includes('\ndiff --git ')) return false
@@ -1125,8 +1260,9 @@ export default function activate(orca, showDiff = showDiffTab) {
     return run(args, undefined, header + hunk)
   }
 
-  orca.panels.handle('scm.hunk', async ({ id, revision, index, action } = {}) => {
-    if (!Number.isSafeInteger(index) || index < 0 || !['stage', 'unstage', 'discard'].includes(action)) {
+  orca.panels.handle('scm.hunk', async ({ id, revision, index, action, lines } = {}) => {
+    if (!Number.isSafeInteger(index) || index < 0 || !['stage', 'unstage', 'discard'].includes(action) ||
+      (lines !== undefined && (action === 'discard' || !Array.isArray(lines) || !lines.length))) {
       throw fail('invalid_params', 'Invalid hunk action.')
     }
     const selection = selectedPreview(id)
@@ -1143,8 +1279,10 @@ export default function activate(orca, showDiff = showDiffTab) {
       }
       const { header, hunks } = splitHunks(live.patch)
       if (index >= hunks.length) throw fail('invalid_params', 'Invalid hunk index.')
+      const hunk = lines === undefined ? hunks[index] : selectHunkLines(hunks[index], lines, action)
+      if (!hunk) throw fail('invalid_params', 'These lines cannot be applied on their own.')
       if (selectedPreview(id) !== selection) throw fail('conflict', 'The selected file changed. Refresh the diff.')
-      await applyHunk(run, header, hunks[index], action)
+      await applyHunk(run, header, hunk, action)
       dropPreview(id)
       orca.panels.post('scm.changed', { id })
     })
@@ -1179,10 +1317,12 @@ export default function activate(orca, showDiff = showDiffTab) {
     })
   })
 
-  async function diffText({ repo, path: file, staged = false, untracked = false, orig } = {}, maxOutput) {
+  async function diffText({ repo, path: file, staged = false, untracked = false, orig } = {}, maxOutput, localOnly = false) {
     checkRepo(repo)
     const paths = checkPaths(repo, orig ? [orig, file] : [file])
-    const flags = ['--literal-pathspecs', 'diff', '--no-color', '--no-ext-diff', '--no-textconv', '--src-prefix=a/', '--dst-prefix=b/']
+    const flags = [...(localOnly ? ['--no-lazy-fetch'] : []),
+      '--literal-pathspecs', 'diff', '--unified=3', '--no-color', '--no-ext-diff', '--no-textconv',
+      '--src-prefix=a/', '--dst-prefix=b/']
     const args = untracked
       ? [...flags, '--no-index', '--', process.platform === 'win32' ? 'NUL' : '/dev/null', file]
       : [...flags, ...(staged ? ['--cached', '--find-renames'] : []), '--', ...paths]
@@ -1262,8 +1402,9 @@ export default function activate(orca, showDiff = showDiffTab) {
   const commitTree = ['--literal-pathspecs', 'diff-tree', '--no-commit-id', '--root', '-r', '-M', '--diff-merges=first-parent',
     '--no-color', '--no-ext-diff', '--no-textconv']
 
-  async function readCommitTree(repo, commit, args, maxOutput) {
-    const { code, stdout, stderr } = await git(repo, [`--attr-source=${commit}`, ...commitTree, ...args], { maxOutput })
+  async function readCommitTree(repo, commit, args, maxOutput, localOnly = false) {
+    const { code, stdout, stderr } = await git(repo, [...(localOnly ? ['--no-lazy-fetch'] : []),
+      `--attr-source=${commit}`, ...commitTree, ...args], { maxOutput })
     if (code !== 0) throw fail('action_failed', stderr.trim() || 'Could not read the selected commit.')
     return stdout
   }
@@ -1273,7 +1414,7 @@ export default function activate(orca, showDiff = showDiffTab) {
     if (commitFileLists.has(key)) return commitFileLists.get(key)
     if (commitFileLists.size >= 8) commitFileLists.delete(commitFileLists.keys().next().value)
     const trees = base ? [base, commit] : [commit]
-    const result = readCommitTree(repo, commit, ['--name-status', '-z', ...trees, '--'], MAX_PREVIEW_SIZE + 1).then(stdout => {
+    const result = readCommitTree(repo, commit, ['--name-status', '-z', ...trees, '--'], MAX_PREVIEW_SIZE + 1, true).then(stdout => {
       if (stdout.length > MAX_PREVIEW_SIZE) throw fail('unavailable', 'There are too many changed files to list.')
       return parseNameStatus(stdout)
     }).catch(error => {
@@ -1291,9 +1432,9 @@ export default function activate(orca, showDiff = showDiffTab) {
     return { repo, ...change, commit, ...(base ? { base } : {}) }
   }
 
-  function commitDiff({ repo, commit, base, path: file, orig }, maxOutput) {
+  function commitDiff({ repo, commit, base, path: file, orig }, maxOutput, localOnly = false) {
     const trees = base ? [base, commit] : [commit]
-    return readCommitTree(repo, commit, ['-p', ...trees, '--', ...(orig ? [orig, file] : [file])], maxOutput)
+    return readCommitTree(repo, commit, ['-p', ...trees, '--', ...(orig ? [orig, file] : [file])], maxOutput, localOnly)
   }
 
   async function resolveCommitRef(repo, ref) {
@@ -1396,15 +1537,16 @@ export default function activate(orca, showDiff = showDiffTab) {
     if (busy.has(repo)) throw fail('conflict', 'Another Git command is still running in this repository.')
     busy.add(repo)
     let attemptedMutation = action === 'ignore'
+    const markMutation = () => { attemptedMutation = true }
     const run = async (args, timeoutMs, input) => {
-      attemptedMutation = true
+      markMutation()
       const r = await git(repo, args, { timeoutMs, input })
       record(repo, args, r)
       if (r.code !== 0) throw fail('action_failed', (r.stderr || r.stdout).trim().split('\n').slice(-4).join('\n') || `git ${args[0]} failed (${r.code})`)
       return r
     }
     try {
-      await fn(run)
+      await fn(run, markMutation)
       orca.log(`git ${action} in ${repo}: ok`)
       return { ok: true }
     } finally {

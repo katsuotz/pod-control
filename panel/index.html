@@ -165,8 +165,15 @@
       .cinfo li.file { padding-left: 0; }
       li.commit .m { color: var(--muted); font-size: 11px; flex-shrink: 0; }
 
-      #historyPane { display: flex; flex: 0 0 40%; flex-direction: column; min-height: 0; border-top: 1px solid var(--line); }
-      #historyPane.collapsed { flex-basis: auto; }
+      #historyResize { position: relative; flex: 0 0 8px; cursor: ns-resize; touch-action: none; }
+      #historyResize::before, #historyResize::after { content: ''; position: absolute; top: 50%; pointer-events: none; }
+      #historyResize::before { inset-inline: 0; height: 1px; background: var(--line); }
+      #historyResize::after { left: 50%; width: 24px; height: 2px; transform: translate(-50%, -50%); border-radius: 1px; background: var(--muted); }
+      #historyResize:hover::after, .resizing-history #historyResize::after { background: var(--accent); }
+      #historyResize:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
+      body.resizing-history { cursor: ns-resize; user-select: none; }
+      #historyPane { display: flex; flex: 0 0 var(--history-pane-size, 40%); flex-direction: column; min-height: 0; }
+      #historyPane.collapsed { flex-basis: auto; border-top: 1px solid var(--line); }
       .history-head { display: flex; flex: none; align-items: center; gap: 2px; padding: 2px 4px; min-width: 0; }
       #historyToggle { flex: none; font-weight: 600; }
       #historyToggle svg { color: var(--muted); transition: transform 0.1s; }
@@ -299,6 +306,9 @@
       <div class="error" id="error" role="alert" hidden></div>
       <div id="repos"></div>
     </div>
+    <div id="historyResize" role="separator" tabindex="0" aria-orientation="horizontal" aria-controls="historyPane" aria-label="Commit history size"
+      aria-valuemin="10" aria-valuemax="90" aria-valuenow="40"
+      aria-description="Use Up and Down to resize, Home and End to go to the limits, and Enter to reset." title="Resize Commit History. Double-click to reset." hidden></div>
     <section id="historyPane" aria-label="Commit History" hidden>
       <div class="history-head" id="historyHead">
         <span class="history-context"><span id="historyRepo"></span><span id="historyBranch"></span></span>
@@ -388,6 +398,12 @@
       const missingMessages = new Set()
       const busyRepos = new Set()
       let historyOpen = true
+      const defaultHistoryPaneSize = 40
+      let historyPaneSize = defaultHistoryPaneSize
+      let appliedHistorySize = {}
+      let historySizeRevision = 0
+      let historySizeWrite = null
+      let historyDrag = null
       let historyRepoPath = null
       const logs = new Map()
       const historyViews = new Map()
@@ -1659,11 +1675,11 @@
         if (view === shownHistory) scheduleHistoryFiles()
       }
       function scheduleHistoryFiles() {
-        if (historyFileFrame !== null || !historyOpen || !shownHistory?.fileJobs.size) return
+        if (historyDrag || historyFileFrame !== null || !historyOpen || !shownHistory?.fileJobs.size) return
         historyFileFrame = requestAnimationFrame(() => {
           historyFileFrame = null
           const view = shownHistory
-          if (!historyOpen || !view?.node.isConnected) return
+          if (historyDrag || !historyOpen || !view?.node.isConnected) return
           const detail = view.fileJobs.values().next().value
           if (!detail) return
           const { files, hash } = detail.info
@@ -1790,9 +1806,10 @@
         }
       }
       function scheduleHistoryPaging() {
-        if (historyPageFrame !== null || !historyOpen || !shownHistory?.pages) return
+        if (historyDrag || historyPageFrame !== null || !historyOpen || !shownHistory?.pages) return
         historyPageFrame = requestAnimationFrame(() => {
           historyPageFrame = null
+          if (historyDrag) return
           const repo = selectedHistoryRepo()
           const entry = repo && logs.get(repo.path)
           const view = shownHistory
@@ -1817,6 +1834,113 @@
       const selectedHistoryRepo = () => statusWorkspaceVersion === workspaceVersion && data?.repos.find((repo) => repo.path === historyRepoPath)
       $('historyBody').addEventListener('scroll', scheduleHistoryPaging)
       window.addEventListener('resize', scheduleHistoryPaging)
+      const historyResize = $('historyResize')
+      const historyPane = $('historyPane')
+      function historyPaneBounds() {
+        const height = Math.max(1, document.body.clientHeight)
+        if (historyResize.hidden) return { height, min: 10, max: 90 }
+        const historyControls = $('historyHead').offsetHeight + $('historySearch').offsetHeight
+        const min = Math.max(10, Math.min(50, Math.ceil((historyControls + 24) * 100 / height)))
+        const max = Math.min(90, Math.max(50, 100 - Math.ceil((historyResize.offsetHeight + 48) * 100 / height)))
+        return { height, min, max }
+      }
+      const clampHistorySize = (size, min = 10, max = 90) => Math.max(min, Math.min(max, Math.round(size)))
+      function applyHistoryPaneSize({ min, max } = historyPaneBounds()) {
+        const size = clampHistorySize(historyPaneSize, min, max)
+        if (appliedHistorySize.min !== min) historyResize.setAttribute('aria-valuemin', min)
+        if (appliedHistorySize.max !== max) historyResize.setAttribute('aria-valuemax', max)
+        if (appliedHistorySize.size !== size) {
+          historyPane.style.setProperty('--history-pane-size', `${size}%`)
+          historyResize.setAttribute('aria-valuenow', size)
+          historyResize.setAttribute('aria-valuetext', `${size}%`)
+        }
+        appliedHistorySize = { min, max, size }
+      }
+      async function readHistoryPaneSize() {
+        const revision = historySizeRevision
+        try {
+          const size = await settings.get('historyPaneSize')
+          if (revision !== historySizeRevision || historyDrag || historySizeWrite) return
+          historyPaneSize = Number.isFinite(size) ? clampHistorySize(size) : defaultHistoryPaneSize
+          applyHistoryPaneSize()
+        } catch (e) {
+          showError(e.message || String(e))
+        }
+      }
+      function saveHistoryPaneSize() {
+        const size = historyPaneSize
+        const revision = ++historySizeRevision
+        const write = Promise.resolve(historySizeWrite).then(() => {
+          if (revision === historySizeRevision) return settings.set('historyPaneSize', size)
+        }).catch((e) => {
+          if (revision === historySizeRevision) showError(e.message || String(e))
+        }).finally(() => {
+          if (historySizeWrite === write) historySizeWrite = null
+        })
+        historySizeWrite = write
+        scheduleHistoryPaging()
+      }
+      function finishHistoryDrag(e) {
+        if (!historyDrag || (e && e.pointerId !== historyDrag.pointer)) return
+        const drag = historyDrag
+        if (drag.frame !== null) cancelAnimationFrame(drag.frame)
+        if (e?.type === 'pointerup') drag.nextY = e.clientY
+        updateHistoryDrag(drag)
+        historyDrag = null
+        if (historyResize.hasPointerCapture(drag.pointer)) historyResize.releasePointerCapture(drag.pointer)
+        document.body.classList.remove('resizing-history')
+        if (historyPaneSize !== drag.preferred) saveHistoryPaneSize()
+        else scheduleHistoryPaging()
+        scheduleHistoryFiles()
+      }
+      function updateHistoryDrag(drag) {
+        const { height, min, max } = drag.bounds
+        const delta = drag.y - drag.nextY
+        const next = delta === 0 ? drag.preferred : clampHistorySize(drag.size + delta / height * 100, min, max)
+        if (next === historyPaneSize) return
+        historyPaneSize = next
+        applyHistoryPaneSize(drag.bounds)
+      }
+      historyResize.addEventListener('pointerdown', (e) => {
+        if (e.button !== 0 || historyDrag || historyResize.hidden) return
+        e.preventDefault()
+        const bounds = historyPaneBounds()
+        const size = clampHistorySize(historyPaneSize, bounds.min, bounds.max)
+        historyDrag = { pointer: e.pointerId, y: e.clientY, nextY: e.clientY, size, preferred: historyPaneSize, bounds, frame: null }
+        historyResize.focus({ preventScroll: true })
+        historyResize.setPointerCapture(e.pointerId)
+        document.body.classList.add('resizing-history')
+      })
+      historyResize.addEventListener('pointermove', (e) => {
+        const drag = historyDrag
+        if (!drag || e.pointerId !== drag.pointer || e.clientY === drag.nextY) return
+        drag.nextY = e.clientY
+        if (drag.frame !== null) return
+        drag.frame = requestAnimationFrame(() => {
+          drag.frame = null
+          if (historyDrag === drag) updateHistoryDrag(drag)
+        })
+      })
+      for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) historyResize.addEventListener(type, finishHistoryDrag)
+      function resetHistoryPaneSize() {
+        historyPaneSize = defaultHistoryPaneSize
+        applyHistoryPaneSize()
+        saveHistoryPaneSize()
+      }
+      historyResize.addEventListener('dblclick', resetHistoryPaneSize)
+      historyResize.addEventListener('keydown', (e) => {
+        if (e.altKey || e.ctrlKey || e.metaKey || !['ArrowUp', 'ArrowDown', 'Home', 'End', 'Enter'].includes(e.key)) return
+        e.preventDefault()
+        e.stopPropagation()
+        if (e.key === 'Enter') { resetHistoryPaneSize(); return }
+        const bounds = historyPaneBounds()
+        const { min, max } = bounds
+        const current = clampHistorySize(historyPaneSize, min, max)
+        const next = { ArrowUp: current + 5, ArrowDown: current - 5, Home: min, End: max }[e.key]
+        historyPaneSize = clampHistorySize(next, min, max)
+        applyHistoryPaneSize(bounds)
+        saveHistoryPaneSize()
+      })
       const historyToggle = ib('chevron', 'Commit History', () => { historyOpen = !historyOpen; renderHistory() }, 'Commits')
       historyToggle.id = 'historyToggle'
       historyToggle.setAttribute('aria-controls', 'historyBody')
@@ -1943,6 +2067,8 @@
         const visible = !!repo && historyOpen
         const options = repo && optionsForHistory(repo.path)
         if (!visible && menuEl?.classList.contains('commit-menu')) closeMenu()
+        if (!visible) finishHistoryDrag()
+        historyResize.hidden = !visible
         pane.hidden = !repo
         pane.classList.toggle('collapsed', !historyOpen)
         historyToggle.setAttribute('aria-expanded', String(visible))
@@ -2346,7 +2472,17 @@
       })
       render()
       readFileView()
-      settings.onDidChange(({ key }) => { if (key === 'fileView') readFileView() })
+      readHistoryPaneSize()
+      const historyPaneObserver = new ResizeObserver(() => {
+        const bounds = historyPaneBounds()
+        if (historyDrag) historyDrag.bounds = bounds
+        applyHistoryPaneSize(bounds)
+      })
+      for (const target of [document.body, $('historyHead'), $('historySearch')]) historyPaneObserver.observe(target)
+      settings.onDidChange(({ key }) => {
+        if (key === 'fileView') readFileView()
+        if (key === 'historyPaneSize' && !historySizeWrite) readHistoryPaneSize()
+      })
       plugin.on('scm.refresh', () => refresh(true))
       plugin.on('scm.navigate', ({ repo, path, staged, direction }) => {
         if (direction !== 1 && direction !== -1) return

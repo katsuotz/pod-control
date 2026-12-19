@@ -40,6 +40,13 @@
     ],
     "settings": [
       {
+        "key": "historyPaneSize",
+        "title": "Commit history size (%)",
+        "description": "Height of the Commits pane as a percentage of the sidebar (10–90).",
+        "type": "number",
+        "default": 40
+      },
+      {
         "key": "fileView",
         "title": "Changed file layout",
         "description": "Show changed files in a flat list or group them by folder.",

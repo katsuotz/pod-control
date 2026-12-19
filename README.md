@@ -35,7 +35,7 @@ orca plugin open local.workspace-changes --panel scm
 
 ## Explore commit history
 
-The **Commits** pane follows the repository you select. Click a file or focus a commit message box to switch repositories.
+The **Commits** pane follows the repository you select. Click a file or focus a commit message box to switch repositories. Drag the divider above **Commits** to resize the pane. Orca saves the height. Double-click the divider to reset it to 40%.
 
 - **Browse branches.** Choose **Current Branch** or **All Branches** to see the commit graph. Scroll down to load older commits.
 - **Check what will sync.** **Incoming** shows commits on the upstream branch that you’re missing. **Outgoing** shows local commits the upstream branch lacks. Both use the last fetched state. Fetch first for the latest comparison.

@@ -3,8 +3,9 @@ import { link, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
-import activate, { git, splitHunks } from './main.mjs'
-import { parseConflictBlocks } from './conflicts.mjs'
+import './git-env.mjs'
+import activate, { git, splitHunks } from '../worker/main.mjs'
+import { parseConflictBlocks } from '../worker/conflicts.mjs'
 
 async function previewRepo(t) {
   const repo = await realpath(await mkdtemp(path.join(tmpdir(), 'pod-preview-edits-')))

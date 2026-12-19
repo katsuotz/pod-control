@@ -3,8 +3,8 @@
 // multi-repo Source Control) and runs `git` with fixed argument lists via spawn,
 // never a shell. The panel only names an action, a repository from the last scan,
 // repository-relative paths and names that are checked against git itself.
-import { execFile, spawn } from 'node:child_process'
-import { promisify } from 'node:util'
+import { spawn } from 'node:child_process'
+import { showDiffTab } from './orca-cli.mjs'
 import { access, appendFile, constants, lstat, mkdir, open, readFile, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { createHash, randomUUID } from 'node:crypto'
 import path from 'node:path'
@@ -377,16 +377,6 @@ const isLowSurrogate = (text, offset) => {
 function patchPage(text, offset) {
   const end = offset + MAX_DIFF
   return text.slice(offset, isLowSurrogate(text, end) ? end - 1 : end)
-}
-
-const execute = promisify(execFile)
-
-async function showDiffTab(target) {
-  // editor.open can leave the selected tab in the background. Request the custom editor explicitly.
-  const cli = path.join(process.env.LOCALAPPDATA, 'Programs', 'orca', 'resources', 'bin', 'orca.exe')
-  await execute(cli, ['plugin', 'open', 'local.workspace-changes', '--editor', target, '--json'],
-    { windowsHide: true, timeout: 15000 })
-  return { opened: true }
 }
 
 export default function activate(orca, showDiff = showDiffTab) {

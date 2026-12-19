@@ -331,7 +331,7 @@
       <div id="historyBody"></div>
     </section>
 
-    <script src="../file-icons.js"></script>
+    <script src="../shared/file-icons.js"></script>
     <script src="./commit-graph.js"></script>
     <script>
       'use strict'
@@ -942,7 +942,7 @@
       }
       async function clone() {
         if (!data || !data.root) return showError('Open a folder on this computer first.')
-        const url = await ask('Clone from URL', { placeholder: 'https://github.com/owner/repo.git', required: true, validate: (v) => (/\s/.test(v) || v.startsWith('-') ? 'That is not a URL git can use.' : null) })
+        const url = await ask('Clone from URL', { placeholder: 'https://git.example.com/team/project.git', required: true, validate: (v) => (/\s/.test(v) || v.startsWith('-') ? 'That is not a URL git can use.' : null) })
         if (!url) return
         const guess = url.replace(/[/\\]+$/, '').split(/[/\\:]/).pop().replace(/\.git$/, '')
         const dir = await ask('Folder name', { value: guess, required: true, hint: `Cloned into ${data.workspace.name}`, validate: (v) => (/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(v) ? null : 'Use letters, digits, ".", "_" or "-".') })
@@ -1575,7 +1575,7 @@
         }
         return [
           action('Open Changes', (current) => openCommitChanges(current, c, currentRepo)),
-          action('Open on GitHub', request('scm.openGitHub')),
+          action('Open Commit in Browser', request('scm.openRemoteCommit')),
           '-',
           action('Checkout (Detached)', (current) => run(current, 'checkoutCommit', { hash })),
           '-',

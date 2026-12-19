@@ -3,8 +3,9 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
-import { createRepositoryLog } from './history.mjs'
-import { git } from './main.mjs'
+import './git-env.mjs'
+import { createRepositoryLog } from '../worker/history.mjs'
+import { git } from '../worker/main.mjs'
 
 const localTime = date => new Date(date).getTime() / 1000
 

@@ -1,10 +1,10 @@
-// node --test worker/
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtemp, mkdir, writeFile, realpath, readFile, rm, rename, symlink } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
-import activate, { findRepos, git, parseStatus, safeRelPath, splitHunks } from './main.mjs'
+import './git-env.mjs'
+import activate, { findRepos, git, parseStatus, safeRelPath, splitHunks } from '../worker/main.mjs'
 
 test('parseStatus', () => {
   const out = [
@@ -41,7 +41,7 @@ test('folder previews show the filename, reuse the same file and isolate identic
   t.after(() => rm(root, { recursive: true, force: true }))
   const handlers = {}
   const opened = []
-  activate({
+  const worker = activate({
     log() {},
     panels: { handle: (name, fn) => { handlers[name] = fn }, post() {} },
     host: {
@@ -56,6 +56,7 @@ test('folder previews show the filename, reuse the same file and isolate identic
     opened.push(target)
     return JSON.parse(await readFile(target, 'utf8'))
   })
+  t.after(() => worker.dispose())
   const file = '[page] café.txt'
   const [one, two] = ['api', 'web'].map(name => path.join(root, name))
   for (const repo of [one, two]) {
@@ -97,7 +98,7 @@ test('folder previews show the filename, reuse the same file and isolate identic
   await assert.rejects(open({ repo: one, path: 'absent' }), /no longer available/)
   const slot = path.dirname(opened[0])
   await rename(slot, slot + '-moved')
-  await symlink(slot + '-moved', slot, 'junction')
+  await symlink(slot + '-moved', slot, process.platform === 'win32' ? 'junction' : 'dir')
   await assert.rejects(open({ repo: one, path: file }), /linked preview directory/)
 })
 
@@ -666,7 +667,7 @@ test('large text preview pages reconstruct the patch and preserve truncation abo
   assert.throws(() => handlers['scm.context']({ ...link, revision: linkDiff.revision, start: 1, count: 1 }), { code: 'unavailable' })
 })
 
-test('working-tree preview rejects paths through a Windows junction', { skip: process.platform !== 'win32' }, async t => {
+test('working-tree preview rejects paths through a linked directory', async t => {
   const { repo, handlers, run, open } = await previewRepo(t)
   const outside = await realpath(await mkdtemp(path.join(tmpdir(), 'workspace-outside-')))
   t.after(() => rm(outside, { recursive: true, force: true }))
@@ -682,14 +683,15 @@ test('working-tree preview rejects paths through a Windows junction', { skip: pr
   await rm(path.join(repo, file))
   await rm(folder, { recursive: true })
   await writeFile(path.join(outside, 'file.txt'), 'outside\n')
-  await symlink(outside, folder, 'junction')
+  await symlink(outside, folder, process.platform === 'win32' ? 'junction' : 'dir')
   await assert.rejects(handlers['scm.preview']({ ...tab, revision: previous.revision }), /symbolic link/)
   assert.throws(() => handlers['scm.context']({ ...tab, revision: previous.revision, start: 1, count: 1 }), { code: 'unavailable' })
   await assert.rejects(handlers['scm.diff']({ repo, path: file }), /symbolic link/)
 })
 
-test('finds nested repos and runs actions end to end', async () => {
+test('finds nested repos and runs actions end to end', async t => {
   const root = await realpath(await mkdtemp(path.join(tmpdir(), 'scm-')))
+  t.after(() => rm(root, { recursive: true, force: true }))
   const init = async (dir) => {
     await mkdir(dir, { recursive: true })
     await git(dir, ['init', '-q', '-b', 'main'])
@@ -705,7 +707,7 @@ test('finds nested repos and runs actions end to end', async () => {
   assert.deepEqual(await findRepos(root, 1), [path.join(root, 'api')])
 
   const handlers = {}
-  activate({
+  const worker = activate({
     log() {},
     panels: { handle: (name, fn) => { handlers[name] = fn }, post() {} },
     host: {
@@ -717,6 +719,7 @@ test('finds nested repos and runs actions end to end', async () => {
       }
     }
   })
+  t.after(() => worker.dispose())
   const repoOf = async (name) => (await handlers['scm.status']()).repos.find((r) => r.path.endsWith(name))
   const api = path.join(root, 'api')
 
@@ -770,7 +773,7 @@ test('finds nested repos and runs actions end to end', async () => {
   await run('commit', { message: 'update y', all: true })
 
   // Remote: add a bare one, publish, then a second clone pushes and we pull/sync.
-  const bare = path.join(root, '..', `${path.basename(root)}-remote.git`)
+  const bare = path.join(root, 'fixture-remote.git')
   await git(root, ['init', '-q', '--bare', '-b', 'main', bare])
   await assert.rejects(run('addRemote', { name: 'bad name', url: bare }), /remote name/)
   await assert.rejects(run('addRemote', { name: 'x', url: 'ext::sh -c touch% /tmp/pwned' }), /not a URL/)
@@ -861,13 +864,14 @@ test('finds nested repos and runs actions end to end', async () => {
   await assert.rejects(handlers['scm.run']({ repo: api, action: 'rm' }), /Unknown action/)
 })
 
-test('resolves conflicts by side and skips collapsed repos', async () => {
+test('resolves conflicts by side and skips collapsed repos', async t => {
   const root = await realpath(await mkdtemp(path.join(tmpdir(), 'scm-')))
+  t.after(() => rm(root, { recursive: true, force: true }))
   const repo = path.join(root, 'r')
   await mkdir(repo)
   for (const args of [['init', '-q', '-b', 'main'], ['config', 'user.email', 't@example.com'], ['config', 'user.name', 'T']]) await git(repo, args)
   const handlers = {}
-  activate({
+  const worker = activate({
     log() {},
     panels: { handle: (name, fn) => { handlers[name] = fn }, post() {} },
     host: {
@@ -878,6 +882,7 @@ test('resolves conflicts by side and skips collapsed repos', async () => {
       }
     }
   })
+  t.after(() => worker.dispose())
   const status = async () => (await handlers['scm.status']()).repos[0]
   const run = (action, extra) => handlers['scm.run']({ repo, action, ...extra })
   const read = (f) => import('node:fs/promises').then((fs) => fs.readFile(path.join(repo, f), 'utf8'))
@@ -939,13 +944,14 @@ test('resolves conflicts by side and skips collapsed repos', async () => {
   assert.deepEqual(skipped, { path: repo, stale: true })
 })
 
-test('commit details, commit actions, file history and .gitignore', async () => {
+test('commit details, commit actions, file history and .gitignore', async t => {
   const root = await realpath(await mkdtemp(path.join(tmpdir(), 'scm-')))
+  t.after(() => rm(root, { recursive: true, force: true }))
   const repo = path.join(root, 'r')
   await mkdir(repo)
   for (const args of [['init', '-q', '-b', 'main'], ['config', 'user.email', 't@example.com'], ['config', 'user.name', 'T']]) await git(repo, args)
   const handlers = {}
-  activate({
+  const worker = activate({
     log() {},
     panels: { handle: (name, fn) => { handlers[name] = fn }, post() {} },
     host: {
@@ -956,6 +962,7 @@ test('commit details, commit actions, file history and .gitignore', async () => 
       }
     }
   })
+  t.after(() => worker.dispose())
   const status = async () => (await handlers['scm.status']()).repos[0]
   const run = (action, extra) => handlers['scm.run']({ repo, action, ...extra })
   const log = async (extra) => (await handlers['scm.log']({ repo, ...extra })).commits
@@ -1039,8 +1046,9 @@ test('commit details, commit actions, file history and .gitignore', async () => 
   await assert.rejects(run('ignore', { pattern: '!keep' }), /Invalid/)
 })
 
-test('auto fetch is opt-in and picks up remote commits', async () => {
+test('auto fetch is opt-in and picks up remote commits', async t => {
   const root = await realpath(await mkdtemp(path.join(tmpdir(), 'scm-')))
+  t.after(() => rm(root, { recursive: true, force: true }))
   const bare = path.join(root, 'remote.git')
   const repo = path.join(root, 'ws', 'r')
   const other = path.join(root, 'other')
@@ -1062,7 +1070,7 @@ test('auto fetch is opt-in and picks up remote commits', async () => {
   const commands = {}
   const bar = []
   const agentCalls = []
-  activate({
+  const worker = activate({
     log() {},
     panels: { handle: (name, fn) => { handlers[name] = fn }, post() {} },
     commands: { register: (id, fn) => { commands[id] = fn } },
@@ -1076,6 +1084,7 @@ test('auto fetch is opt-in and picks up remote commits', async () => {
       }
     }
   })
+  t.after(() => worker.dispose())
   const status = async () => (await handlers['scm.status']()).repos[0]
   const settle = async () => {
     for (let i = 0; i < 50 && (await handlers['scm.output']()).entries.every((e) => !e.cmd.startsWith('git fetch')); i++) await new Promise((r) => setTimeout(r, 50))

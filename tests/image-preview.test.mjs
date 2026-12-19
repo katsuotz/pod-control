@@ -3,8 +3,9 @@ import { mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/pro
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
-import activate, { git } from './main.mjs'
-import { IMAGE_CHUNK, IMAGE_LIMIT } from './image-preview.mjs'
+import './git-env.mjs'
+import activate, { git } from '../worker/main.mjs'
+import { IMAGE_CHUNK, IMAGE_LIMIT } from '../worker/image-preview.mjs'
 
 async function previewRepo(t) {
   const repo = await realpath(await mkdtemp(path.join(tmpdir(), 'pod-images-')))

@@ -3,8 +3,9 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
-import { git, splitHunks } from './main.mjs'
-import { selectHunkLines } from './selected-hunk.mjs'
+import './git-env.mjs'
+import { git, splitHunks } from '../worker/main.mjs'
+import { selectHunkLines } from '../worker/selected-hunk.mjs'
 
 const hunk = (...lines) => [...lines, ''].join('\n')
 

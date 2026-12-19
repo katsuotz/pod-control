@@ -4,7 +4,7 @@ import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 
 const window = {};
-runInNewContext(readFileSync(new URL('./word-diff.js', import.meta.url), 'utf8'), { window });
+runInNewContext(readFileSync(new URL('../editor/word-diff.js', import.meta.url), 'utf8'), { window });
 
 function ranges(before, after) {
   return structuredClone(window.wordDiff.ranges(before, after));

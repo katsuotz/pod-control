@@ -2,10 +2,28 @@
   "manifestVersion": 2,
   "execution": "trusted-worker",
   "id": "workspace-changes",
-  "name": "Pod Control — Git for Orca",
+  "name": "Pod Control",
   "icon": "assets/orca-mascot.png",
-  "version": "0.3.0",
-  "description": "Review Git changes across repositories in one folder. Click a file to preview its diff in the main editor or double-click to keep a separate tab.",
+  "publisher": "katsuotz",
+  "version": "0.4.0",
+  "description": "Git for Orca. Review code and image diffs across repositories, stage individual lines, resolve merge conflicts, and search commit history.",
+  "repository": "https://github.com/katsuotz/pod-control",
+  "cover": {
+    "path": "assets/screenshots/code-review.png",
+    "alt": "Pod Control showing a split TypeScript diff beside three repositories and a commit graph."
+  },
+  "screenshots": [
+    {
+      "path": "assets/screenshots/code-review.png",
+      "alt": "Before and after views of a map layer with controls for staging individual hunks.",
+      "caption": "Review changes across repositories in the main editor."
+    },
+    {
+      "path": "assets/screenshots/image-review.png",
+      "alt": "A draggable divider compares two color schemes for a trail map.",
+      "caption": "Swipe across an image to compare revisions."
+    }
+  ],
   "license": "MIT",
   "engines": {
     "orca": ">=1.4.274"
@@ -39,6 +57,13 @@
       }
     ],
     "settings": [
+      {
+        "key": "commitHosts",
+        "title": "Commit hosts",
+        "description": "Map self-hosted domains to github, gitlab, bitbucket (Data Center), gitea or forgejo. Example: git.example.org=gitlab,code.example.org=forgejo",
+        "type": "string",
+        "default": ""
+      },
       {
         "key": "historyPaneSize",
         "title": "Commit history size (%)",

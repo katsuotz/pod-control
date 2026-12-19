@@ -1,29 +1,41 @@
-import { execFile } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import path from 'node:path'
 import { promisify } from 'node:util'
+import { remoteCommitUrl } from './remote-commit.mjs'
+import { orcaCli } from './orca-cli.mjs'
 
 const execute = promisify(execFile)
 
-function githubRepository(remotes) {
-  const matches = []
-  for (const line of remotes.split(/\r?\n/)) {
-    const remote = /^(\S+)\s+(\S+)\s+\(fetch\)$/.exec(line)
-    if (!remote) continue
-    const match = /^(?:git@github\.com:|(?:https?|ssh|git):\/\/(?:[^/\s]+@)?github\.com\/)\b([\w-]+)\/([\w.-]+?)\/?$/i.exec(remote[2])
-    if (!match) continue
-    const name = match[2].replace(/\.git$/i, '')
-    if (!name || name === '.' || name === '..') continue
-    const slug = `${match[1]}/${name}`
-    if (remote[1] === 'origin') return slug
-    matches.push(slug)
-  }
-  return matches[0]
+export function openBrowser(file, args) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(file, args, { detached: true, stdio: 'ignore', windowsHide: true })
+    // Some xdg-open handlers stay attached until the browser closes.
+    const timer = setTimeout(resolve, 2000)
+    child.once('error', error => {
+      clearTimeout(timer)
+      reject(error)
+    })
+    child.once('exit', code => {
+      clearTimeout(timer)
+      if (code === 0) resolve()
+      else reject(new Error('Browser launcher failed'))
+    })
+    child.unref()
+  })
 }
 
-export function registerCommitTools({ orca, git, fail, checkRepo, checkCommit, readSettings, getWorkspaceId }, run = execute) {
+function browserCommand(platform, windowsRoot, url) {
+  if (platform === 'win32' && windowsRoot) {
+    return [path.win32.join(windowsRoot, 'System32', 'rundll32.exe'), ['url.dll,FileProtocolHandler', url]]
+  }
+  if (platform === 'darwin') return ['/usr/bin/open', [url]]
+  if (platform === 'linux') return ['xdg-open', [url]]
+}
+
+export function registerCommitTools({ orca, git, fail, checkRepo, checkCommit, readSettings, getWorkspaceId }, run = execute,
+  { launch = openBrowser, platform = process.platform, windowsRoot = process.env.SystemRoot } = {}) {
   async function cli(args) {
-    const file = path.join(process.env.LOCALAPPDATA, 'Programs', 'orca', 'resources', 'bin', 'orca.exe')
-    const { stdout } = await run(file, [...args, '--json'], { windowsHide: true, timeout: 25000, maxBuffer: 4 * 1024 * 1024 })
+    const { stdout } = await run(orcaCli(), [...args, '--json'], { windowsHide: true, timeout: 25000, maxBuffer: 4 * 1024 * 1024 })
       .catch(error => {
         if (error.stdout) return error
         throw fail('action_failed', 'Could not reach the Orca CLI. Check the selected chat before trying again.')
@@ -56,15 +68,17 @@ export function registerCommitTools({ orca, git, fail, checkRepo, checkCommit, r
       .map(a => ({ id: a.orcaSessionId, label: [a.title, a.agent, a.orcaSessionId.slice(0, 8)].filter(Boolean).join(' · ') }))
   }
 
-  orca.panels.handle('scm.openGitHub', async ({ repo, hash } = {}) => {
+  orca.panels.handle('scm.openRemoteCommit', async ({ repo, hash } = {}) => {
     checkRepo(repo)
     const full = await checkCommit(repo, hash)
-    const { code, stdout } = await git(repo, ['remote', '-v'])
-    const slug = code === 0 && githubRepository(stdout)
-    if (!slug) throw fail('unavailable', 'This repository has no github.com remote.')
-    const url = `https://github.com/${slug}/commit/${full}`
-    await run(path.join(process.env.SystemRoot, 'System32', 'rundll32.exe'), ['url.dll,FileProtocolHandler', url],
-      { windowsHide: true, timeout: 15000 })
+    const [{ code, stdout }, { commitHosts }] = await Promise.all([git(repo, ['remote', '-v']), readSettings()])
+    const url = code === 0 && remoteCommitUrl(stdout, full, commitHosts)
+    if (!url) throw fail('unavailable', 'No supported fetch remote found. For self-hosted Git, configure Commit hosts in Pod Control settings.')
+    const command = browserCommand(platform, windowsRoot, url)
+    if (!command) throw fail('unavailable', 'Opening the browser is unavailable on this system.')
+    await launch(...command).catch(() => {
+      throw fail('action_failed', 'Could not open the commit in the default browser.')
+    })
     return { url }
   })
 

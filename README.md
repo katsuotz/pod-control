@@ -3,29 +3,31 @@
 </p>
 <h1 align="center">Pod Control — Git for Orca</h1>
 
-Open a parent folder in Orca to review changes across all its Git repositories. Work directly on the current branches of `api/`, `web/`, and `docs/` from one sidebar. Each repository starts expanded, and you can collapse the ones you want to hide.
+Open one parent folder in Orca and review its Git repositories together. Work directly on each repository’s current branch, stage individual lines, and explore commit history from one sidebar.
 
-Click a changed file to preview its diff in the main editor. Double-click to keep it in a separate tab.
+![Split code diff, repository changes and commit graph in the Trail Atlas sample workspace](assets/screenshots/code-review.png)
 
-## Install on Windows
+## Install
 
-Version 0.3.0 uses a local folder install. It expects Orca’s CLI at `%LOCALAPPDATA%\Programs\orca\resources\bin\orca.exe` and opens diffs with the local plugin ID `local.workspace-changes`.
+Use Orca Desktop 1.4.274 or newer with its CLI enabled and Git 2.47 or newer on your PATH. Pod Control works with local Git repositories on Windows, macOS, and Linux. On Linux, **Open Commit in Browser** uses `xdg-open`.
 
-Use Orca Desktop 1.4.274 or newer with `orca` and Git available in PowerShell. Tested with Orca 1.4.313 and Git for Windows 2.55.
+**Windows and macOS**
 
-```powershell
-git clone https://github.com/katsuotz/pod-control.git
-Set-Location pod-control
-orca plugin install .
+```sh
+orca plugin install katsuotz/pod-control
 ```
 
-Review the permissions Orca displays. If you trust the code, run the approval command Orca prints. The plugin runs a Node.js worker with your account’s file and Git access. It can open files and workspaces, read agent status, save its settings, and launch an agent when you choose **Generate Commit Message**.
+**Linux**
 
-Open your parent folder in Orca, then select **Pod Control** in the sidebar. You can also open the panel from PowerShell.
-
-```powershell
-orca plugin open local.workspace-changes --panel scm
+```sh
+orca-ide plugin install katsuotz/pod-control
 ```
+
+To install from a mirror, replace `katsuotz/pod-control` with its HTTPS or SSH Git URL. To install from a local checkout, run the same command with `.` from the plugin directory.
+
+Review the permissions and run the approval command Orca prints if you trust the plugin. Pod Control runs a Node.js worker with your account’s file and Git access. It can open files and workspaces, read agent status, and save settings. Commit message generation and commit chat actions can send Git context to the agent you select.
+
+Open the folder containing your repositories and select **Pod Control** in the sidebar. Click a file to preview it in the main editor. Double-click to keep it in a separate tab.
 
 ## Review changes
 
@@ -36,6 +38,8 @@ orca plugin open local.workspace-changes --panel scm
 - **Stage a whole hunk.** With no lines selected, use **Stage hunk** or **Unstage hunk**. **Discard** asks for confirmation before removing an unstaged hunk. These actions require a complete text diff for a modified, tracked file.
 - **Resolve conflicts.** Open a text file under **Merge Changes**. For each conflict, accept the current side, the incoming side, or both. Choose **Edit Result** to write your own resolution. Each choice updates the working file. Stage it separately after reviewing the result.
 
+![Swipe comparison of two SVG trail maps in the sample workspace](assets/screenshots/image-review.png)
+
 ## Explore commit history
 
 The **Commits** pane follows the repository you select. Click a file or focus a commit message box to switch repositories. Drag the divider above **Commits** to resize the pane. Orca saves the height. Double-click the divider to reset it to 40%.
@@ -45,6 +49,12 @@ The **Commits** pane follows the repository you select. Click a file or focus a 
 - **Find a commit.** Click the search icon and choose message, author, hash prefix, or date. Dates use your local calendar and the commit timestamp. Enter them as `YYYY-MM-DD`.
 - **Review a commit.** Right-click a commit and choose **Open Changes**. Use **Changed files** to filter and jump between read-only diffs in the same tab. Merge commits are compared with their first parent.
 - **Trace one file.** Choose **File History** on a tracked file to see its previous changes.
+
+### Open a commit on your Git host
+
+Right-click a pushed commit and choose **Open Commit in Browser**. Pod Control recognizes GitHub, GitLab.com, Bitbucket Cloud, Azure DevOps (`dev.azure.com`), Codeberg, and Gitea.com. It prefers the `origin` fetch URL, then the first supported fetch remote. Links use HTTPS and omit Git credentials.
+
+For self-hosted servers, enter comma-separated domain mappings in **Pod Control → Commit hosts**. For example, `git.example.org=gitlab,code.example.org=forgejo`. Choose `github`, `gitlab`, `bitbucket` (Data Center), `gitea`, or `forgejo`. The Git and web hostnames must match. Local review, staging, commits, and Git sync work independently of these mappings.
 
 ## Keyboard shortcuts
 
@@ -64,6 +74,18 @@ The repository scan depth defaults to three levels. Adjust it in the plugin sett
 
 Orca needs a file for each custom editor tab. Pod Control creates small `.orcadiff` files in `.orca-workspace-changes/` under the folder you opened. Each file contains only a tab ID. The worker reads the diff from Git.
 
+## Development
+
+Clone the repository and run these commands from its root with Node.js 22 or 24. On Linux, use `orca-ide` in place of `orca`.
+
+```sh
+node --test "tests/*.test.mjs"
+orca plugin check .
+orca plugin install .
+```
+
+Orca treats local and GitHub installs as separate plugins. Disable the other copy before testing to avoid duplicate panels and competing diff editors.
+
 ## License and credits
 
-[MIT](LICENSE). Based on [Git Source Control](https://github.com/rekanara/git-source-control-orca-plugin) by Rekanara Digital Labs. Syntax highlighting uses a bundled copy of [PrismJS](editor/syntax/README.md) under its [MIT license](editor/syntax/LICENSE).
+[MIT](LICENSE). Based on [Git Source Control](https://github.com/rekanara/git-source-control-orca-plugin) by Rekanara Digital Labs. See [third-party notices](THIRD_PARTY_NOTICES.txt) for licenses and credits.

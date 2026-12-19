@@ -703,7 +703,6 @@
             { label: 'Commit', run: () => commit(repo) },
             { label: 'Commit Staged', run: () => commit(repo, { mode: 'staged' }) },
             { label: 'Commit All', run: () => commit(repo, { mode: 'all' }) },
-            { label: 'Undo Last Commit', run: sure('Undo the last commit? Its changes stay staged.', r('undoCommit')), disabled: !repo.oid },
             { label: 'Abort Rebase', run: r('rebaseAbort'), hidden: repo.state !== 'rebase' },
             '-',
             { label: 'Commit Staged (Amend)', run: () => commit(repo, { amend: true, mode: 'staged' }), disabled: !repo.oid },

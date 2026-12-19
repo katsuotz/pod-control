@@ -497,15 +497,13 @@ test('finds nested repos and runs actions end to end', async () => {
   await assert.rejects(run('createBranch', { branch: '-f' }), /Invalid branch name/)
   await assert.rejects(run('switch', { branch: 'nope' }), /doesn't exist/)
 
-  // Amend and undo.
   await run('commit', { amend: true, message: 'add y (amended)' })
-  let log = (await handlers['scm.log']({ repo: api })).commits
+  const log = (await handlers['scm.log']({ repo: api })).commits
   assert.deepEqual(log.map((c) => c.subject), ['add y (amended)', 'first'])
-  await run('undoCommit')
-  st = await repoOf('api')
-  assert.deepEqual(st.staged.map((f) => f.path), ['y.txt'])
 
   // Stash and pop.
+  await writeFile(path.join(api, 'y.txt'), 'updated y\n')
+  await run('stage', { paths: ['y.txt'] })
   await run('stash', { message: 'wip y' })
   st = await repoOf('api')
   assert.equal(st.staged.length, 0)
@@ -517,7 +515,7 @@ test('finds nested repos and runs actions end to end', async () => {
   assert.ok(st.staged.length + st.changes.length > 0)
   await assert.rejects(run('stashDrop', { index: -1 }), /Invalid stash/)
 
-  await run('commit', { message: 'add y again', all: true })
+  await run('commit', { message: 'update y', all: true })
 
   // Remote: add a bare one, publish, then a second clone pushes and we pull/sync.
   const bare = path.join(root, '..', `${path.basename(root)}-remote.git`)

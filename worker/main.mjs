@@ -714,7 +714,6 @@ export default function activate(orca, showDiff = showDiffTab) {
       if (then === 'push') await push({}, run, repo)
       else if (then === 'sync') await sync({}, run, repo)
     },
-    undoCommit: (p, run) => run(['reset', '--soft', 'HEAD~1']),
 
     // Pull, push, fetch
     pull: (p, run) => run(['pull'], NET),

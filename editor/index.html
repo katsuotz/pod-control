@@ -93,6 +93,48 @@
     .navigation button { padding-inline: 4px; }
     #files { gap: 0; }
     #files button { padding-inline: 2px; }
+    #files button[aria-disabled="true"] { opacity: 0.44; cursor: default; background: transparent; }
+    .review-bar {
+      display: flex;
+      flex: 0 0 100%;
+      min-width: 0;
+      align-items: center;
+      gap: 8px;
+      padding-bottom: 8px;
+      border-bottom: 1px solid var(--border);
+    }
+    .review-subject { flex: 1; font-weight: 600; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .review-hash, .review-status { font: 11px var(--mono); color: var(--muted); }
+    .review-picker {
+      width: min(580px, calc(100vw - 24px));
+      max-height: min(600px, calc(100vh - 24px));
+      padding: 12px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      color: var(--fg);
+      background: var(--chrome);
+    }
+    .review-picker[open] { display: flex; flex-direction: column; gap: 8px; }
+    .review-picker::backdrop { background: rgb(0 0 0 / 0.3); }
+    .review-picker-header { display: flex; align-items: center; justify-content: space-between; }
+    .review-picker h2 { font-size: 14px; margin: 0; }
+    #review-search {
+      min-height: 32px;
+      padding: 5px 8px;
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      color: inherit;
+      background: var(--bg);
+      font: inherit;
+    }
+    #review-search:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+    .review-list { min-height: 0; overflow: auto; margin: 0; padding: 0; list-style: none; }
+    .review-file { display: flex; justify-content: flex-start; width: 100%; text-align: left; }
+    .review-file[aria-current="true"] { background: var(--hover); }
+    .review-path { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+    .review-list .empty-result { padding: 4px 8px; color: var(--muted); }
+    .review-paging { display: flex; align-items: center; justify-content: space-between; color: var(--muted); }
+    #review-browse, #review-close, .review-paging button { border-color: var(--border); }
     #open, #expand, #collapse { border-color: var(--border); }
     .notice { margin: 0; padding: 8px 16px; border-bottom: 1px solid var(--border); color: var(--warning); overflow-wrap: anywhere; }
     #error { color: var(--remove); }
@@ -207,9 +249,15 @@
 </head>
 <body>
   <header class="toolbar">
+    <div class="review-bar" id="review-bar" hidden>
+      <span class="review-hash" id="review-hash"></span>
+      <span class="review-subject" id="review-subject"></span>
+      <button id="review-browse" type="button" aria-haspopup="dialog">Changed files</button>
+    </div>
     <div class="file">
       <div id="files" class="navigation" role="group" aria-label="Changed files" hidden>
         <button id="prev-file" type="button" title="Previous changed file (Alt+↑)" aria-label="Previous changed file" aria-keyshortcuts="Alt+ArrowUp"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m15 18-6-6 6-6"/></svg></button>
+        <span class="hunk-position" id="file-position" aria-live="polite" hidden></span>
         <button id="next-file" type="button" title="Next changed file (Alt+↓)" aria-label="Next changed file" aria-keyshortcuts="Alt+ArrowDown"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></svg></button>
       </div>
       <span id="file-icon"></span>
@@ -255,6 +303,22 @@
       <p id="empty-detail"></p>
     </div>
   </main>
+  <dialog id="review-picker" class="review-picker" aria-labelledby="review-picker-title">
+    <header class="review-picker-header">
+      <h2 id="review-picker-title">Changed files</h2>
+      <button id="review-close" type="button">Close</button>
+    </header>
+    <input id="review-search" type="search" placeholder="Filter by path" aria-label="Filter changed files by path" autofocus>
+    <ul id="review-list" class="review-list" aria-label="Commit files"></ul>
+    <div id="review-paging" class="review-paging">
+      <span id="review-count" role="status"></span>
+      <div class="navigation" aria-label="File list pages">
+        <button id="review-prev-page" type="button">Previous page</button>
+        <button id="review-next-page" type="button">Next page</button>
+      </div>
+    </div>
+    <p id="review-error" class="notice" role="status" hidden></p>
+  </dialog>
   <script src="../file-icons.js"></script>
   <script src="./syntax/highlight.js"></script>
   <script src="./word-diff.js"></script>
@@ -811,13 +875,14 @@
       fields['file-path'].title = caption;
       fields['file-path'].hidden = !caption;
       fields['file-name'].title = next.path;
-      fields.stage.textContent = next.base ? `${next.base.slice(0, 8)} → ${next.commit.slice(0, 8)}`
+      fields.stage.textContent = next.review ? statusLabel[next.status] ?? next.status
+        : next.base ? `${next.base.slice(0, 8)} → ${next.commit.slice(0, 8)}`
         : next.commit ? next.commit.slice(0, 8)
         : next.untracked ? 'Untracked' : next.staged ? 'Staged' : 'Unstaged';
       fields.stage.title = next.base ? `${next.base} → ${next.commit}`
         : next.commit ? 'Commit ' + next.commit : statusLabel[next.status] ?? next.status ?? '';
       fields.stage.hidden = false;
-      fields.files.hidden = !!next.commit;
+      updateReviewControls();
       fields.open.hidden = !!next.commit;
       fields.open.disabled = next.status === 'D';
       fields.open.title = fields.open.disabled ? 'The source file was deleted' : 'Open source file';
@@ -844,6 +909,140 @@
 
     const host = window.orca;
     let requestState = null;
+    const reviewPicker = fields['review-picker'];
+    const reviewSearch = fields['review-search'];
+    const reviewPageSize = 100;
+    let reviewPage = 0;
+    let reviewMatches = [];
+
+    function updateReviewControls() {
+      const review = preview?.review;
+      fields['review-bar'].hidden = !review;
+      fields.files.hidden = !preview || (!!preview.commit && !review);
+      fields['file-position'].hidden = !review;
+      if (!review) {
+        fields['prev-file'].removeAttribute('aria-disabled');
+        fields['next-file'].removeAttribute('aria-disabled');
+        return;
+      }
+      const { hash, subject, files, index } = review;
+      fields['review-hash'].textContent = hash.slice(0, 8);
+      fields['review-hash'].title = hash;
+      fields['review-subject'].textContent = subject;
+      fields['review-subject'].title = subject;
+      fields['file-position'].textContent = (index + 1) + ' / ' + files.length;
+      fields['file-position'].setAttribute('aria-label', 'File ' + (index + 1) + ' of ' + files.length);
+      fields['prev-file'].setAttribute('aria-disabled', String(index <= 0 || !!requestState?.reviewing));
+      fields['next-file'].setAttribute('aria-disabled', String(index >= files.length - 1 || !!requestState?.reviewing));
+    }
+
+    function renderReviewFiles() {
+      const { files, index } = preview.review;
+      const start = reviewPage * reviewPageSize;
+      const end = Math.min(start + reviewPageSize, reviewMatches.length);
+      const rows = document.createDocumentFragment();
+      for (let i = start; i < end; i++) {
+        const fileIndex = reviewMatches[i];
+        const { path, status, orig } = files[fileIndex];
+        const row = element('li');
+        const button = element('button', 'review-file');
+        button.type = 'button';
+        button.dataset.fileIndex = fileIndex;
+        button.setAttribute('aria-current', String(fileIndex === index));
+        const label = orig ? orig + ' → ' + path : path;
+        button.title = label;
+        const badge = element('span', 'review-status', status);
+        badge.setAttribute('aria-label', statusLabel[status] || status);
+        button.append(FileIcons.file(path), element('span', 'review-path', label), badge);
+        row.append(button);
+        rows.append(row);
+      }
+      if (!rows.childElementCount) rows.append(element('li', 'empty-result', 'No matching files.'));
+      fields['review-list'].replaceChildren(rows);
+      fields['review-list'].scrollTop = 0;
+      fields['review-count'].textContent = reviewMatches.length
+        ? (start + 1) + '–' + end + ' of ' + reviewMatches.length.toLocaleString()
+        : '0 files';
+      fields['review-prev-page'].disabled = start === 0;
+      fields['review-next-page'].disabled = end === reviewMatches.length;
+    }
+
+    function filterReviewFiles(page = 0) {
+      const query = reviewSearch.value.trim().toLowerCase();
+      reviewMatches = [];
+      preview.review.files.forEach(({ path, orig }, index) => {
+        if (!query || path.toLowerCase().includes(query) || orig?.toLowerCase().includes(query)) reviewMatches.push(index);
+      });
+      reviewPage = page;
+      renderReviewFiles();
+    }
+
+    fields['review-browse'].addEventListener('click', () => {
+      if (!preview?.review || reviewPicker.open) return;
+      reviewSearch.value = '';
+      setNotice(fields['review-error'], '');
+      filterReviewFiles(Math.floor(preview.review.index / reviewPageSize));
+      reviewPicker.showModal();
+      fields['review-list'].querySelector('[aria-current="true"]')?.scrollIntoView({ block: 'nearest' });
+    });
+    fields['review-close'].addEventListener('click', () => reviewPicker.close());
+    fields['review-prev-page'].addEventListener('click', () => { reviewPage--; renderReviewFiles(); });
+    fields['review-next-page'].addEventListener('click', () => { reviewPage++; renderReviewFiles(); });
+    reviewSearch.addEventListener('input', () => filterReviewFiles());
+    reviewSearch.addEventListener('keydown', event => {
+      if (event.isComposing || event.key !== 'Enter') return;
+      event.preventDefault();
+      if (reviewMatches.length) void openReviewFile(reviewMatches[reviewPage * reviewPageSize]);
+    });
+    fields['review-list'].addEventListener('click', event => {
+      const button = event.target.closest('button[data-file-index]');
+      if (button) void openReviewFile(Number(button.dataset.fileIndex));
+    });
+
+    function finishRequest(state) {
+      state.inFlight = false;
+      if (state === requestState && state.refreshQueued) {
+        state.refreshQueued = false;
+        void refresh(state);
+      }
+    }
+
+    async function openReviewFile(index) {
+      const state = requestState;
+      const selection = preview;
+      const review = selection?.review;
+      if (!state || state.inFlight || !review?.files[index]) return;
+      if (index === review.index) {
+        if (reviewPicker.open) reviewPicker.close();
+        return;
+      }
+      state.inFlight = state.reviewing = true;
+      updateReviewControls();
+      fields['review-list'].setAttribute('aria-busy', 'true');
+      setNotice(fields['review-error'], '');
+      try {
+        const result = await host.plugin.request('scm.reviewFile', { id: state.id, revision: selection.revision, index });
+        if (state !== requestState) return;
+        renderPreview({ ...result, review: { ...review, ...result.review } });
+        if (reviewPicker.open) reviewPicker.close();
+      } catch (error) {
+        if (state !== requestState) return;
+        state.refreshQueued = true;
+        const message = 'Could not switch files. ' + error.message;
+        if (reviewPicker.open) setNotice(fields['review-error'], message);
+        else {
+          fields.error.dataset.operation = 'navigate';
+          setNotice(fields.error, message);
+        }
+      } finally {
+        state.reviewing = false;
+        if (state === requestState) {
+          updateReviewControls();
+          fields['review-list'].removeAttribute('aria-busy');
+        }
+        finishRequest(state);
+      }
+    }
 
     function settingsError(error) {
       fields.error.dataset.operation = 'settings';
@@ -890,7 +1089,10 @@
         if (!result.unchanged) {
           const next = fullView && sameFile(result) && result.truncated && result.patchLength
             ? await completePatch(result, state) : result;
-          if (next && state === requestState) renderPreview(next);
+          if (next && state === requestState) {
+            if (reviewPicker.open && next.review?.index !== preview?.review?.index) reviewPicker.close();
+            renderPreview(next);
+          }
         }
         if (fields.error.dataset.operation === 'refresh') setNotice(fields.error, '');
       } catch (error) {
@@ -900,11 +1102,7 @@
           setNotice(fields.error, `Could not refresh diff. ${error.message}`);
         } else emptyState('Could not load diff', error.message);
       } finally {
-        state.inFlight = false;
-        if (state === requestState && state.refreshQueued) {
-          state.refreshQueued = false;
-          void refresh(state);
-        }
+        finishRequest(state);
       }
     }
 
@@ -919,12 +1117,16 @@
       requestState = null;
       preview = null;
       gaps = [];
+      if (reviewPicker.open) reviewPicker.close();
+      reviewMatches = [];
+      fields['review-list'].replaceChildren();
+      fields['review-list'].removeAttribute('aria-busy');
+      updateReviewControls();
       fields['file-icon'].replaceChildren();
       fields['file-name'].textContent = 'Git Diff';
       fields['file-name'].title = '';
       fields['file-path'].hidden = true;
       fields.stage.hidden = true;
-      fields.files.hidden = true;
       fields.controls.hidden = true;
       setNotice(fields.error, '');
       setNotice(fields.warning, '');
@@ -941,6 +1143,7 @@
 
     async function navigateFile(direction) {
       const selection = preview;
+      if (selection?.review) return openReviewFile(selection.review.index + direction);
       if (!selection || selection.commit || applyingHunk) return;
       try {
         await host.plugin.request('scm.navigate', { id: requestState.id, revision: selection.revision, direction });
@@ -953,12 +1156,12 @@
     }
 
     document.addEventListener('keydown', event => {
-      if (event.defaultPrevented || event.isComposing || event.ctrlKey || event.metaKey ||
+      if (event.defaultPrevented || event.isComposing || event.ctrlKey || event.metaKey || reviewPicker.open ||
           event.target.closest?.('input, textarea, select, [contenteditable="true"]')) return;
       if (!event.altKey && event.key === 'F7' && headings.length) {
         event.preventDefault();
         jumpTo((hunkIndex + (event.shiftKey ? -1 : 1) + headings.length) % headings.length);
-      } else if (!event.shiftKey && event.altKey && preview && !preview.commit &&
+      } else if (!event.shiftKey && event.altKey && preview && (!preview.commit || preview.review) &&
                  (event.key === 'ArrowUp' || event.key === 'ArrowDown')) {
         event.preventDefault();
         if (!event.repeat) void navigateFile(event.key === 'ArrowUp' ? -1 : 1);
@@ -992,8 +1195,9 @@
       host.settings.onDidChange(({ key }) => { if (key === 'syntaxTheme') void readTheme(); });
       void readTheme();
       host.document.onDidChange(readDocument);
-      host.plugin.on('scm.changed', ({ id }) => {
-        if (id === requestState?.id) void refresh(requestState, true);
+      host.plugin.on('scm.changed', ({ id, revision }) => {
+        if (id !== requestState?.id || (revision && (requestState.reviewing || revision === preview?.revision))) return;
+        void refresh(requestState, true);
       });
       document.addEventListener('visibilitychange', () => void refresh(requestState, true));
       const timer = setInterval(() => {

@@ -324,6 +324,47 @@ test('commit previews use historical paths and the first parent across renames, 
   assert.equal(await run(['status', '--porcelain']), '')
 })
 
+test('commit review navigates a large file list in one read-only tab and rejects stale selections', async t => {
+  const { repo, handlers, run, open } = await previewRepo(t)
+  const changes = Array.from({ length: 1000 }, (_, i) =>
+    `M 100644 inline folder-${String(i).padStart(4, '0')}/file.txt\ndata ${String(i).length}\n${i}\n`)
+  await run(['fast-import', '--quiet'], { input: [
+    'commit refs/heads/review', 'committer Test <test@example.invalid> 1700000000 +0000',
+    'data 6', 'Review', changes.join(''), ''
+  ].join('\n') })
+  const hash = (await run(['rev-parse', 'review'])).trim()
+  const preview = handlers['scm.preview']
+  const start = performance.now()
+  const tab = await handlers['scm.openReview']({ repo, hash })
+  const first = await preview(tab)
+  const loaded = performance.now()
+  assert.equal(first.review.subject, 'Review')
+  assert.equal(first.review.hash, hash)
+  assert.equal(first.review.files.length, 1000)
+  assert.equal(first.review.index, 0)
+  assert.equal(first.path, 'folder-0000/file.txt')
+  assert.match(first.text, /^\+0$/m)
+  assert.equal(first.canEditHunks, undefined)
+  const select = (index, revision = first.revision) => handlers['scm.reviewFile']({ ...tab, index, revision })
+  await assert.rejects(select(1000), { code: 'invalid_params' })
+  const last = await select(999)
+  t.diagnostic(`1,000 files: first preview ${Math.round(loaded - start)} ms, jump to last file ${Math.round(performance.now() - loaded)} ms`)
+  assert.deepEqual(last.review, { index: 999 })
+  assert.equal(last.path, 'folder-0999/file.txt')
+  assert.match(last.text, /^\+999$/m)
+  await assert.rejects(select(1), { code: 'unavailable' })
+  const refreshed = await preview(tab)
+  assert.equal(refreshed.review.index, 999)
+  assert.equal(refreshed.review.files.length, 1000)
+  assert.deepEqual(await preview({ ...tab, revision: last.revision }), { unchanged: true })
+  assert.deepEqual(handlers['scm.context']({ ...tab, revision: last.revision, start: 1, count: 1 }), { lines: ['999'] })
+  const single = await open(first.path, { hash, pinned: true })
+  assert.notEqual(single.id, tab.id)
+  await assert.rejects(handlers['scm.reviewFile']({ ...single, index: 0, revision: last.revision }), { code: 'unavailable' })
+  const empty = (await run(['commit-tree', hash + '^{tree}', '-p', hash, '-m', 'empty'])).trim()
+  assert.deepEqual(await handlers['scm.openReview']({ repo, hash: empty }), { empty: true })
+})
+
 test('compares a selected commit with local upstream, merge base, and explicit refs', async t => {
   const { repo, handlers, run, open } = await previewRepo(t)
   const compare = (hash, mode, ref) => handlers['scm.compare']({ repo, hash, mode, ref })

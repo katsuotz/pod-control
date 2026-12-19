@@ -1528,11 +1528,17 @@
       async function openCommitChanges(repo, commit, currentRepo) {
         cancelPreview()
         const revision = historyRevision(repo)
-        const info = await toggleCommit(repo, commit, true)
-        const file = info?.files[0]
-        const selected = currentRepo()
-        if (file && selected && historyRevision(selected) === revision) {
-          await openDiff(selected, file, { hash: info.hash, pinned: true })
+        const selected = () => {
+          const current = currentRepo()
+          return current?.path === repo.path && historyRevision(current) === revision ? current : null
+        }
+        if (!selected()) return
+        try {
+          const result = await plugin.request('scm.openReview', { repo: repo.path, hash: commit.hash })
+          const current = selected()
+          if (result?.empty && current) await toggleCommit(current, commit, true)
+        } catch (e) {
+          if (selected()) showError(e.message || String(e))
         }
       }
       function commitMenu(repo, c, currentRepo, loadedCommits) {

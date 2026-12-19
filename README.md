@@ -1,8 +1,11 @@
-# Workspace Changes for Orca
+<p align="center">
+  <img src="assets/orca-mascot.png" width="144" height="144" alt="Pod Control orca wearing a Git cap">
+</p>
+<h1 align="center">Pod Control — Git for Orca</h1>
 
-Open one folder in Orca and review Git changes across all the repositories inside it. The sidebar shows each repository’s branch and changed files. Click a file to open its diff in the main editor, or double-click to keep it in a separate tab.
+Open a parent folder in Orca to review changes across all its Git repositories. Work directly on the current branches of `api/`, `web/`, and `docs/` from one sidebar. Each repository starts expanded, and you can collapse the ones you want to hide.
 
-You can work directly on your current branches. For example, open a folder containing `api/`, `web/`, and `docs/` and review all three repositories without creating worktrees.
+Click a changed file to preview its diff in the main editor. Double-click to keep it in a separate tab.
 
 ## Install on Windows
 
@@ -11,14 +14,14 @@ Version 0.3.0 uses a local folder install. It expects Orca’s CLI at `%LOCALAPP
 Use Orca Desktop 1.4.274 or newer with `orca` and Git available in PowerShell. Tested with Orca 1.4.313 and Git for Windows 2.55.
 
 ```powershell
-git clone https://github.com/katsuotz/orca-workspace-changes.git
-Set-Location orca-workspace-changes
+git clone https://github.com/katsuotz/pod-control.git
+Set-Location pod-control
 orca plugin install .
 ```
 
 Review the permissions Orca displays. If you trust the code, run the approval command Orca prints. The plugin runs a Node.js worker with your account’s file and Git access. It can open files and workspaces, read agent status, save its settings, and launch an agent when you choose **Generate Commit Message**.
 
-Open your parent folder in Orca, then select **Workspace Changes** in the sidebar. You can also open the panel from PowerShell.
+Open your parent folder in Orca, then select **Pod Control** in the sidebar. You can also open the panel from PowerShell.
 
 ```powershell
 orca plugin open local.workspace-changes --panel scm
@@ -29,7 +32,18 @@ orca plugin open local.workspace-changes --panel scm
 - **Find a file.** Filter by repository or path. Switch between a flat list and a folder tree using the sidebar toolbar. Orca remembers your choice.
 - **Read a diff.** Choose **Split** or **Unified**. Highlights show exactly which text changed within a line. Expand a gap for more context or choose **Show full file** to read the surrounding code in the diff.
 - **Stage part of a file.** Use **Stage hunk** or **Unstage hunk** above a block of changes. For unstaged changes, **Discard** asks for confirmation before permanently removing that block. Hunk actions require a complete text diff for a modified, tracked file.
-- **Review history.** Choose **Show Commit History** on a repository or **File History** on a tracked file. Select a historical change to open a read-only diff in the main editor. Merge commits are compared with their first parent.
+
+## Explore commit history
+
+The **Commits** pane follows the repository you select. Click a file or focus a commit message box to switch repositories.
+
+- **Browse branches.** Choose **Current Branch** or **All Branches** to see the commit graph. Scroll down to load older commits.
+- **Check what will sync.** **Incoming** shows commits on the upstream branch that you’re missing. **Outgoing** shows local commits the upstream branch lacks. Both use the last fetched state. Fetch first for the latest comparison.
+- **Find a commit.** Click the search icon and choose message, author, hash prefix, or date. Dates use your local calendar and the commit timestamp. Enter them as `YYYY-MM-DD`.
+- **Review a commit.** Right-click a commit and choose **Open Changes**. Use **Changed files** to filter and jump between read-only diffs in the same tab. Merge commits are compared with their first parent.
+- **Trace one file.** Choose **File History** on a tracked file to see its previous changes.
+
+## Keyboard shortcuts
 
 | Shortcut | Action |
 | --- | --- |
@@ -43,7 +57,7 @@ Choose **GitHub**, **VS Code**, **Catppuccin**, or **Off** in the diff’s synta
 
 The repository scan depth defaults to three levels. Adjust it in the plugin settings, or use **Refresh** after adding a repository. Automatic fetching is off by default.
 
-Orca needs a file for each custom editor tab. Workspace Changes creates small `.orcadiff` files in `.orca-workspace-changes/` under the folder you opened. Each file contains only a tab ID. The worker reads the diff from Git.
+Orca needs a file for each custom editor tab. Pod Control creates small `.orcadiff` files in `.orca-workspace-changes/` under the folder you opened. Each file contains only a tab ID. The worker reads the diff from Git.
 
 ## License and credits
 

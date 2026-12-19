@@ -1,4 +1,4 @@
-// Git Source Control worker. Runs in Orca's separate Node process (trusted-worker).
+// Pod Control worker. Runs in Orca's separate Node process (trusted-worker).
 // Finds every Git repository inside the focused workspace folder (like VS Code's
 // multi-repo Source Control) and runs `git` with fixed argument lists via spawn,
 // never a shell. The panel only names an action, a repository from the last scan,
@@ -529,7 +529,7 @@ export default function activate(orca, showDiff = showDiffTab) {
       text,
       icon: 'branch',
       tone: list.some((s) => s.conflicts) ? 'warning' : 'neutral',
-      tooltip: list.length ? `Git: ${workspace?.name ?? ''}. Click for every repository.` : 'Git Source Control'
+      tooltip: list.length ? `Pod Control · ${workspace?.name ?? ''}. Click for every repository.` : 'Pod Control — Git for Orca'
     }
     const key = JSON.stringify(item)
     if (key === barKey) return
@@ -939,7 +939,7 @@ export default function activate(orca, showDiff = showDiffTab) {
   function selectedPreview(id) {
     const selection = previews.get(id)
     if (!selection || selection.workspaceId !== workspaceId) {
-      throw fail('unavailable', 'Select a file in Workspace Changes to start reviewing.')
+      throw fail('unavailable', 'Select a file in Pod Control to start reviewing.')
     }
     checkRepo(selection.repo)
     return selection

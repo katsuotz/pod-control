@@ -45,7 +45,7 @@
       border-bottom: 1px solid var(--border);
     }
     .file { flex: 1 1 150px; min-width: 0; display: flex; align-items: center; gap: 10px; }
-    .file-icon { color: var(--muted); }
+    #file-icon { display: inline-flex; color: var(--muted); }
     .file-name, .file-path { white-space: pre; overflow: hidden; text-overflow: ellipsis; }
     .file-name { margin: 0; font-size: 14px; font-weight: 650; }
     .file-path { color: var(--muted); font-size: 12px; }
@@ -212,7 +212,7 @@
         <button id="prev-file" type="button" title="Previous changed file (Alt+↑)" aria-label="Previous changed file" aria-keyshortcuts="Alt+ArrowUp"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m15 18-6-6 6-6"/></svg></button>
         <button id="next-file" type="button" title="Next changed file (Alt+↓)" aria-label="Next changed file" aria-keyshortcuts="Alt+ArrowDown"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></svg></button>
       </div>
-      <svg aria-hidden="true" class="file-icon" viewBox="0 0 24 24"><path d="M13 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V10zM13 3v7h7M8 14h4m-2-2v4m4 2h3"/></svg>
+      <span id="file-icon"></span>
       <div class="file-label">
         <h1 class="file-name" id="file-name">Git Diff</h1>
         <div class="file-path" id="file-path" hidden></div>
@@ -255,6 +255,7 @@
       <p id="empty-detail"></p>
     </div>
   </main>
+  <script src="../file-icons.js"></script>
   <script src="./syntax/highlight.js"></script>
   <script src="./word-diff.js"></script>
   <script>
@@ -802,6 +803,7 @@
       gaps = next.truncated ? [] : hiddenRanges(preview.parsed, next.lineCount);
       if (fullView) for (const gap of gaps) gap.top = gap.count;
       const path = next.path.split('/');
+      fields['file-icon'].replaceChildren(FileIcons.file(next.path));
       fields['file-name'].textContent = path.pop();
       const directory = path.join('/');
       const caption = next.orig ? `${next.orig} → ${next.path}` : directory;
@@ -917,6 +919,7 @@
       requestState = null;
       preview = null;
       gaps = [];
+      fields['file-icon'].replaceChildren();
       fields['file-name'].textContent = 'Git Diff';
       fields['file-name'].title = '';
       fields['file-path'].hidden = true;

@@ -31,7 +31,9 @@
         background: var(--bg);
       }
       #changesPane { flex: 1; min-height: 0; overflow: auto; padding: 5px 4px 16px; }
-      svg.i { width: 15px; height: 15px; stroke: currentColor; fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; flex-shrink: 0; }
+      svg.i, svg.explorer-icon { width: 15px; height: 15px; stroke: currentColor; fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; flex-shrink: 0; }
+      svg.explorer-icon { color: var(--muted); pointer-events: none; }
+      .fname .explorer-icon { vertical-align: -3px; margin-right: 5px; }
       button {
         font: inherit;
         font-size: 12px;
@@ -296,6 +298,7 @@
       <div id="historyBody"></div>
     </section>
 
+    <script src="../file-icons.js"></script>
     <script src="./commit-graph.js"></script>
     <script>
       'use strict'
@@ -317,7 +320,6 @@
         minus: '<path d="M5 12h14"/>',
         diff: '<rect x="2" y="4" width="20" height="16" rx="2"/><path d="M12 4v16M5 12h4m6 0h4m-2-2v4"/>',
         file: '<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/>',
-        folder: '<path d="M3 7V5a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/>',
         tree: '<path d="M3 4v13a2 2 0 0 0 2 2h3M3 10h5M12 10h9M12 19h9M3 4h18"/>',
         list: '<path d="M8 5h13M8 12h13M8 19h13M3 5h.01M3 12h.01M3 19h.01"/>',
         ignore: '<circle cx="12" cy="12" r="9"/><path d="m5.6 5.6 12.8 12.8"/>',
@@ -712,7 +714,7 @@
             active = Math.max(0, Math.min(active, shown.length - 1))
             list.replaceChildren(...shown.map((it, i) => {
               const li = el('li', { className: `qi${i === active ? ' active' : ''}`, role: 'option' },
-                it.icon ? icon(it.icon) : null,
+                it.icon ? icon(it.icon) : it.file ? FileIcons.file(it.file) : it.folder ? FileIcons.folder(false) : null,
                 el('span', { className: 'ql', textContent: it.label }),
                 it.description ? el('span', { className: 'qd', textContent: it.description }) : null)
               li.addEventListener('mousedown', (e) => { e.preventDefault(); done(it.value) })
@@ -757,13 +759,14 @@
       }
       const ask = (title, opts) => quickPick({ title, input: true, ...(opts || {}) })
 
-      function showDialog(title, body, wide) {
+      function showDialog(title, body, wide, file) {
         closeMenu()
         const box = el('div', { className: `qpbox${wide ? ' wide' : ''}`, role: 'dialog' })
         const overlay = el('div', { className: 'qp' }, box)
         const close = () => { overlay.remove(); document.removeEventListener('keydown', onKey, true) }
         const onKey = (e) => { if (e.key === 'Escape') { e.preventDefault(); close() } }
-        box.append(el('div', { className: 'qtitle' }, el('span', { className: 'grow', textContent: title }), ib('close', 'Close', close)), body)
+        box.append(el('div', { className: 'qtitle' }, file ? FileIcons.file(file) : null,
+          el('span', { className: 'grow', textContent: title }), ib('close', 'Close', close)), body)
         overlay.addEventListener('mousedown', (e) => { if (e.target === overlay) close() })
         document.addEventListener('keydown', onKey, true)
         document.body.append(overlay)
@@ -1053,9 +1056,9 @@
         const slash = f.path.lastIndexOf('/')
         const base = f.path.slice(slash + 1)
         const dot = base.lastIndexOf('.')
-        const items = [{ label: `/${f.path}`, description: 'this file', value: `/${f.path}` }]
-        if (dot > 0) items.push({ label: `*${base.slice(dot)}`, description: `every ${base.slice(dot)} file`, value: `*${base.slice(dot)}` })
-        if (slash > 0) items.push({ label: `/${f.path.slice(0, slash)}/`, description: 'this folder', value: `/${f.path.slice(0, slash)}/` })
+        const items = [{ label: `/${f.path}`, description: 'this file', value: `/${f.path}`, file: f.path }]
+        if (dot > 0) items.push({ label: `*${base.slice(dot)}`, description: `every ${base.slice(dot)} file`, value: `*${base.slice(dot)}`, file: '*' + base.slice(dot) })
+        if (slash > 0) items.push({ label: `/${f.path.slice(0, slash)}/`, description: 'this folder', value: `/${f.path.slice(0, slash)}/`, folder: true })
         const pattern = await quickPick({ title: 'Add to .gitignore', placeholder: 'What should Git ignore?', items })
         if (pattern) run(repo, 'ignore', { pattern })
       }
@@ -1090,7 +1093,7 @@
           list.append(row)
         }
         if (!commits.length) list.append(el('li', { className: 'note', textContent: 'No commits touch this file yet.' }))
-        showDialog(`History of ${file}`, el('div', { className: 'scroll' }, list), true)
+        showDialog(`History of ${file}`, el('div', { className: 'scroll' }, list), true, file)
         list.querySelector('button')?.focus()
       }
       async function blame(repo, file) {
@@ -1113,7 +1116,7 @@
             l.text || ' '))
         }
         if (res.truncated) pre.append(el('div', { className: 'note', textContent: '… only the first 5000 lines are shown' }))
-        showDialog(`Blame ${file}`, el('div', { className: 'scroll' }, pre), true)
+        showDialog(`Blame ${file}`, el('div', { className: 'scroll' }, pre), true, file)
       }
       async function openFile(repo, f) {
         cancelPreview()
@@ -1142,7 +1145,7 @@
       function fileButton(f, showDirectory) {
         const slash = f.path.lastIndexOf('/')
         return el('button', { className: 'fname', type: 'button', title: `${f.orig ? `${f.orig} → ` : ''}${f.path} • click to preview, double-click to pin` },
-          f.path.slice(slash + 1),
+          FileIcons.file(f.path), f.path.slice(slash + 1),
           showDirectory && slash > 0 ? el('span', { className: 'dir', textContent: f.path.slice(0, slash) }) : null)
       }
       function historicalFileRow(repo, hash, f, base, canOpen) {
@@ -1227,12 +1230,13 @@
             const key = JSON.stringify([group, folder])
             let open = !collapsed.has(key)
             const contents = el('ul')
-            const summary = el('summary', { title: folder }, icon('chevron', 'chev'), icon('folder'), el('span', { className: 'folder-name', textContent: name }))
+            const summary = el('summary', { title: folder }, icon('chevron', 'chev'), FileIcons.folder(open), el('span', { className: 'folder-name', textContent: name }))
             summary.dataset.folder = key
             const details = el('details', { open }, summary, contents)
             details.addEventListener('toggle', () => {
               if (!details.isConnected || details.open === open) return
               open = details.open
+              summary.querySelector('.explorer-icon').replaceWith(FileIcons.folder(open))
               if (open) collapsed.delete(key)
               else collapsed.add(key)
               cancelPreview()

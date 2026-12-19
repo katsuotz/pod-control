@@ -163,8 +163,9 @@
       .menu {
         position: fixed;
         z-index: 50;
-        min-width: 210px;
+        min-width: min(210px, calc(100vw - 12px));
         max-width: calc(100vw - 12px);
+        max-height: calc(100vh - 12px);
         overflow: auto;
         padding: 4px;
         background: var(--bg);
@@ -174,9 +175,9 @@
         box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
       }
       .menu .mi { display: flex; width: 100%; align-items: center; gap: 8px; border: 0; border-radius: 4px; padding: 4px 10px; font-size: 13px; text-align: left; }
-      .menu .mi:hover:not(:disabled), .menu .mi:focus-visible { background: var(--accent); color: var(--accent-fg); outline: none; }
+      .menu .mi:hover:not(:disabled), .menu .mi:focus-visible, .menu .mi[aria-expanded="true"] { background: var(--accent); color: var(--accent-fg); outline: none; }
       .menu .mi .l { flex: 1; }
-      .menu .mi.back { color: var(--muted); font-size: 12px; }
+      .menu .mi .l, .comparison-heading, .qhint { min-width: 0; overflow-wrap: anywhere; }
       .menu .sep { height: 1px; background: var(--line); margin: 4px 6px; }
 
       /* Quick pick / input box, like VS Code's */
@@ -407,65 +408,171 @@
       // ---------- menu ----------
 
       let menuEl = null
-      function closeMenu() {
-        if (menuEl) menuEl.remove()
+      let menuReturnFocus = null
+      let hoverTrigger = null
+      function closeMenu(restoreFocus = false) {
+        const trigger = menuReturnFocus
+        menuEl?.remove()
         menuEl = null
+        menuReturnFocus = null
+        hoverTrigger = null
+        if (restoreFocus === true && trigger?.isConnected && !trigger.closest('[hidden]')) trigger.focus({ preventScroll: true })
       }
-      function openMenu(anchor, items) {
-        closeMenu()
-        const m = el('div', { className: 'menu', role: 'menu' })
-        menuEl = m
-        const stack = []
-        const place = () => {
-          const r = anchor.getBoundingClientRect()
-          m.style.maxHeight = `${innerHeight - 12}px`
-          const w = m.offsetWidth
-          const h = m.offsetHeight
-          m.style.left = `${Math.max(6, Math.min(r.right - w, innerWidth - w - 6))}px`
-          m.style.top = `${r.bottom + 2 + h > innerHeight - 6 ? Math.max(6, r.top - h - 2) : r.bottom + 2}px`
+      function moreButton(title, show) {
+        const trigger = ib('more', title, (button) => show(button, false))
+        trigger.setAttribute('aria-haspopup', 'menu')
+        let timer
+        const leave = () => {
+          clearTimeout(timer)
+          if (hoverTrigger !== trigger) return
+          timer = setTimeout(() => {
+            if (hoverTrigger === trigger && !menuEl.matches(':focus-within')) closeMenu()
+          }, 250)
         }
-        const show = (list, label) => {
-          m.replaceChildren()
-          if (stack.length) {
-            const back = el('button', { className: 'mi back', type: 'button' }, icon('right', 'flip'), el('span', { className: 'l', textContent: label }))
-            back.firstChild.style.transform = 'rotate(180deg)'
-            back.addEventListener('click', () => { const prev = stack.pop(); show(prev.list, prev.label) })
-            m.append(back, el('div', { className: 'sep' }))
+        trigger.addEventListener('pointerenter', (e) => {
+          clearTimeout(timer)
+          if (e.pointerType !== 'mouse' || e.buttons || menuEl) return
+          timer = setTimeout(() => {
+            if (menuEl || !trigger.isConnected || !trigger.matches(':hover') || trigger.disabled) return
+            const preview = show(trigger, true)
+            if (!preview) return
+            preview.addEventListener('pointerenter', () => clearTimeout(timer))
+            preview.addEventListener('pointerleave', leave)
+          }, 320)
+        })
+        trigger.addEventListener('pointerleave', leave)
+        trigger.addEventListener('pointerdown', () => clearTimeout(timer))
+        return trigger
+      }
+      function placeSubmenu(menu, trigger) {
+        const r = trigger.getBoundingClientRect()
+        const right = innerWidth - r.right - 6
+        const left = r.left - 6
+        const side = Math.max(left, right)
+        if (side >= 165 && side < menu.offsetWidth) {
+          menu.style.minWidth = '0'
+          menu.style.width = Math.floor(side) + 'px'
+        }
+        const w = menu.offsetWidth
+        let x = right >= w || right >= left ? r.right : r.left - w
+        let y = r.top - 5
+        if (side < w) {
+          const above = r.top - 6
+          const below = innerHeight - r.bottom - 6
+          const parent = trigger.parentElement.getBoundingClientRect()
+          const preferAbove = r.top - parent.top < parent.bottom - r.bottom
+          const up = Math.min(above, below) >= menu.offsetHeight ? preferAbove : above > below
+          menu.style.maxHeight = (up ? above : below) + 'px'
+          x = r.right - w
+          y = up ? r.top - menu.offsetHeight : r.bottom
+        }
+        menu.style.left = Math.max(6, Math.min(x, innerWidth - w - 6)) + 'px'
+        menu.style.top = Math.max(6, Math.min(y, innerHeight - menu.offsetHeight - 6)) + 'px'
+      }
+      function menuLevel(list) {
+        const menu = el('div', { className: 'menu', role: 'menu' })
+        let timer
+        let active
+        const collapse = () => {
+          clearTimeout(timer)
+          if (!active) return
+          active.setAttribute('aria-expanded', 'false')
+          menu.querySelector(':scope > .menu').remove()
+          active = null
+        }
+        let lastSep = true
+        for (const it of list) {
+          if (it === '-') {
+            if (!lastSep) menu.append(el('div', { className: 'sep' }))
+            lastSep = true
+            continue
           }
-          let lastSep = true
-          for (const it of list) {
-            if (it === '-') {
-              if (!lastSep) m.append(el('div', { className: 'sep' }))
-              lastSep = true
-              continue
-            }
-            if (!it || it.hidden) continue
-            lastSep = false
-            const b = el('button', { className: 'mi', type: 'button', disabled: !!it.disabled, role: 'menuitem' },
-              el('span', { className: 'l', textContent: it.label }), it.sub ? icon('right') : null)
-            b.addEventListener('click', () => {
-              if (it.sub) { stack.push({ list, label }); show(it.sub, it.label) } else { closeMenu(); it.run() }
+          if (!it || it.hidden) continue
+          lastSep = false
+          const b = el('button', { className: 'mi', type: 'button', disabled: !!it.disabled, role: 'menuitem' },
+            el('span', { className: 'l', textContent: it.label }), it.sub ? icon('right') : null)
+          if (it.sub) {
+            b.setAttribute('aria-haspopup', 'menu')
+            b.setAttribute('aria-expanded', 'false')
+          }
+          const expand = () => {
+            clearTimeout(timer)
+            if (active === b) return
+            collapse()
+            if (!it.sub || b.disabled || !b.isConnected) return
+            active = b
+            b.setAttribute('aria-expanded', 'true')
+            const child = menuLevel(it.sub)
+            child.setAttribute('aria-label', it.label)
+            child.addEventListener('pointerenter', () => clearTimeout(timer))
+            child.addEventListener('keydown', (e) => {
+              if (e.key !== 'ArrowLeft' && e.key !== 'Escape') return
+              e.stopPropagation()
+              e.preventDefault()
+              collapse()
+              b.focus({ preventScroll: true })
             })
-            m.append(b)
+            menu.append(child)
+            placeSubmenu(child, b)
           }
-          if (m.lastChild && m.lastChild.className === 'sep') m.lastChild.remove()
-          place()
-          const first = m.querySelector('.mi:not(.back):not(:disabled)')
-          if (first) first.focus()
+          b.addEventListener('pointerenter', (e) => {
+            clearTimeout(timer)
+            if (e.pointerType === 'mouse' && !e.buttons && active !== b && (active || it.sub)) {
+              timer = setTimeout(expand, 180)
+            }
+          })
+          b.addEventListener('pointerleave', () => clearTimeout(timer))
+          b.addEventListener('click', () => {
+            if (!it.sub) { closeMenu(true); it.run(); return }
+            expand()
+            menu.querySelector(':scope > .menu > .mi:not(:disabled)')?.focus()
+          })
+          menu.append(b)
         }
+        if (menu.lastChild?.className === 'sep') menu.lastChild.remove()
+        menu.addEventListener('scroll', collapse)
+        menu.addEventListener('pointerleave', () => {
+          clearTimeout(timer)
+          if (active && !menu.querySelector(':scope > .menu:focus-within')) timer = setTimeout(collapse, 250)
+        })
+        menu.addEventListener('keydown', (e) => {
+          if (e.target.closest('.menu') !== menu) return
+          if (e.key === 'ArrowRight' && e.target.hasAttribute('aria-haspopup')) {
+            e.preventDefault()
+            e.target.click()
+          } else if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+            e.preventDefault()
+            collapse()
+            const items = [...menu.querySelectorAll(':scope > .mi:not(:disabled)')]
+            const step = e.key === 'ArrowUp' ? -1 : 1
+            items[(items.indexOf(e.target) + step + items.length) % items.length].focus()
+          }
+        })
+        return menu
+      }
+      function openMenu(anchor, items, { point, commitFocus, hover = false } = {}) {
+        closeMenu()
+        const m = menuLevel(items)
+        if (commitFocus) m.classList.add('commit-menu')
+        menuEl = m
+        menuReturnFocus = hover ? null : commitFocus
+        hoverTrigger = hover ? anchor : null
         document.body.append(m)
-        show(items, '')
+        const r = anchor.getBoundingClientRect()
+        if (hover) m.style.maxHeight = Math.max(r.top - 8, innerHeight - r.bottom - 8) + 'px'
+        const w = m.offsetWidth
+        const h = m.offsetHeight
+        const x = point ? point.x : r.right - w
+        let y = point ? point.y : r.bottom + 2
+        if (!point && y + h > innerHeight - 6) y = r.top - h - 2
+        m.style.left = Math.max(6, Math.min(x, innerWidth - w - 6)) + 'px'
+        m.style.top = Math.max(6, Math.min(y, innerHeight - h - 6)) + 'px'
+        if (!hover) m.querySelector('.mi:not(:disabled)')?.focus()
+        return m
       }
       document.addEventListener('mousedown', (e) => { if (menuEl && !menuEl.contains(e.target)) closeMenu() }, true)
       document.addEventListener('keydown', (e) => {
-        if (!menuEl) return
-        const items = [...menuEl.querySelectorAll('.mi:not(:disabled)')]
-        const i = items.indexOf(document.activeElement)
-        if (e.key === 'Escape') { e.preventDefault(); closeMenu() }
-        else if (e.key === 'ArrowDown') { e.preventDefault(); items[(i + 1) % items.length].focus() }
-        else if (e.key === 'ArrowUp') { e.preventDefault(); items[(i - 1 + items.length) % items.length].focus() }
-        else if (e.key === 'ArrowRight' && document.activeElement && document.activeElement.querySelector('.i') && !document.activeElement.classList.contains('back')) document.activeElement.click()
-        else if (e.key === 'ArrowLeft') { const back = menuEl.querySelector('.back'); if (back) back.click() }
+        if (menuEl && e.key === 'Escape') { e.preventDefault(); closeMenu(true) }
       })
       addEventListener('blur', closeMenu)
       addEventListener('resize', closeMenu)
@@ -1275,7 +1382,7 @@
           ib('check', 'Commit', () => commit(repo)),
           historyButton,
           ib('refresh', 'Refresh', () => refresh(true)),
-          ib('more', 'More Actions…', (b) => openMenu(b, repoMenu(repo)))
+          moreButton('More Actions…', (b, hover) => openMenu(b, repoMenu(repo), { hover }))
         )
         details.append(el('summary', { className: 'rhead' },
           icon('chevron', 'chev'), icon('repo'), name, branchBtn, el('span', { className: 'grow' }),

@@ -27,7 +27,7 @@ To install from a mirror, replace `katsuotz/pod-control` with its HTTPS or SSH G
 
 Review the permissions and run the approval command Orca prints if you trust the plugin. Pod Control runs a Node.js worker with your account’s file and Git access. It can open files and workspaces, read agent status, and save settings. Commit message generation and commit chat actions can send Git context to the agent you select.
 
-Open the folder containing your repositories and select **Pod Control** in the sidebar. Click a file to preview it in the main editor. Double-click to keep it in a separate tab.
+Open the folder containing your repositories and select **Pod Control** in the sidebar. Click a file in **Changes** or **Staged Changes** to preview its diff. Each click reuses the workspace’s **Changes** tab. Double-click a file to keep its diff in a separate tab.
 
 ## Review changes
 

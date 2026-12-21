@@ -5,7 +5,7 @@
   "name": "Pod Control",
   "icon": "assets/orca-mascot.png",
   "publisher": "katsuotz",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Git for Orca. Review code and image diffs across repositories, stage individual lines, resolve merge conflicts, and search commit history.",
   "repository": "https://github.com/katsuotz/pod-control",
   "cover": {

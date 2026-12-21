@@ -36,7 +36,7 @@ test('safeRelPath', () => {
   assert.ok(!safeRelPath('/r', ''))
 })
 
-test('folder previews show the filename, reuse the same file and isolate identical names and pins', async t => {
+test('folder changes reuse one preview across files, stages and repositories and isolate pins', async t => {
   const root = await realpath(await mkdtemp(path.join(tmpdir(), 'workspace-diff-')))
   t.after(() => rm(root, { recursive: true, force: true }))
   const handlers = {}
@@ -58,6 +58,7 @@ test('folder previews show the filename, reuse the same file and isolate identic
   })
   t.after(() => worker.dispose())
   const file = '[page] café.txt'
+  const notes = 'notes.txt'
   const [one, two] = ['api', 'web'].map(name => path.join(root, name))
   for (const repo of [one, two]) {
     await mkdir(repo)
@@ -66,37 +67,56 @@ test('folder previews show the filename, reuse the same file and isolate identic
   }
   await git(one, ['add', '.'])
   await writeFile(path.join(one, file), 'modified\n')
+  await writeFile(path.join(one, notes), 'notes\n')
   await handlers['scm.status']()
   const open = handlers['scm.openDiff']
   const read = handlers['scm.preview']
   const preview = await open({ repo: one, path: file })
-  assert.equal(path.basename(opened[0]), file + '.orcadiff')
+  const previewPath = opened[0]
+  assert.equal(path.basename(previewPath), 'Changes.orcadiff')
   const working = await read(preview)
   assert.match(working.text, /-api\n\+modified/)
   assert.deepEqual(await read({ ...preview, revision: working.revision }), { unchanged: true })
-  const pinned = await open({ repo: one, path: file, staged: true, pinned: true })
-  assert.notEqual(pinned.id, preview.id)
-  assert.equal(path.basename(opened[1]), file + ' (staged).orcadiff')
-  const other = await open({ repo: two, path: file })
-  assert.notEqual(other.id, preview.id)
-  assert.notEqual(opened[0], opened[2])
-  assert.equal(path.basename(opened[2]), file + '.orcadiff')
-  assert.match((await read(other)).text, /\+web/)
-  assert.deepEqual(await open({ repo: one, path: file }), preview)
-  assert.equal(opened[0], opened[3])
-  assert.match((await read(preview)).text, /\+modified/)
-  assert.match((await read(pinned)).text, /\+api/)
+
+  const pins = []
+  const pinPaths = []
+  for (const [repo, name, staged, text] of [
+    [one, file, false, /\+modified/], [one, file, true, /\+api/],
+    [one, notes, false, /\+notes/], [two, file, false, /\+web/]
+  ]) {
+    const tab = await open({ repo, path: name, staged, pinned: true })
+    const target = opened.at(-1)
+    assert.equal(path.basename(target), `${name} (${staged ? 'staged' : 'working'}).orcadiff`)
+    pins.push({ tab, text })
+    pinPaths.push(target)
+  }
+  assert.equal(new Set([preview.id, ...pins.map(({ tab }) => tab.id)]).size, 5)
+  assert.equal(new Set([previewPath, ...pinPaths]).size, 5)
+  assert.deepEqual(await open({ repo: one, path: file, pinned: true }), pins[0].tab)
+  assert.equal(opened.at(-1), pinPaths[0])
+
+  for (const [repo, name, staged, text] of [[one, notes, false, /\+notes/], [one, file, true, /\+api/], [two, file, false, /\+web/]]) {
+    assert.deepEqual(await open({ repo, path: name, staged }), preview)
+    assert.equal(opened.at(-1), previewPath)
+    const current = await read({ ...preview, revision: working.revision })
+    assert.equal(current.repo, repo)
+    assert.equal(current.path, name)
+    assert.equal(current.staged, staged)
+    assert.match(current.text, text)
+  }
+  for (const { tab, text } of pins) assert.match((await read(tab)).text, text)
   await writeFile(path.join(two, file), 'second edit\n')
-  assert.match((await read(other)).text, /\+second edit/)
+  assert.match((await read(preview)).text, /\+second edit/)
   await git(two, ['add', '.'])
-  assert.equal((await read(other)).text, '')
+  assert.equal((await read(preview)).text, '')
   await Promise.all([open({ repo: one, path: file }), open({ repo: two, path: file, staged: true })])
-  assert.match((await read(other)).text, /\+second edit/)
-  assert.match((await read(preview)).text, /\+modified/)
+  assert.deepEqual(opened.slice(-2), [previewPath, previewPath])
+  assert.match((await read(preview)).text, /\+second edit/)
+  assert.match((await read(pins[0].tab)).text, /\+modified/)
   await assert.rejects(open({ repo: one, path: '../web/wrong' }), /Bad file path/)
   await assert.rejects(open({ repo: root, path: 'api/file' }), /Unknown repository/)
   await assert.rejects(open({ repo: one, path: 'absent' }), /no longer available/)
-  const slot = path.dirname(opened[0])
+  const slot = path.dirname(previewPath)
   await rename(slot, slot + '-moved')
   await symlink(slot + '-moved', slot, process.platform === 'win32' ? 'junction' : 'dir')
   await assert.rejects(open({ repo: one, path: file }), /linked preview directory/)
@@ -480,19 +500,28 @@ test('hunk actions apply only the selected current hunk of tracked text', async 
   const { 'scm.preview': preview, 'scm.hunk': hunk, 'scm.navigate': navigate } = handlers
   const file = '[content].txt'
   const target = path.join(repo, file)
+  const other = path.join(repo, 'other.txt')
   const lines = Array.from({ length: 40 }, (_, i) => `line ${i + 1}`)
   await writeFile(target, lines.join('\n') + '\n')
+  await writeFile(other, lines.join('\n') + '\n')
   await run(['add', '-A'])
   await run(['commit', '-qm', 'original'])
   lines[2] = 'first edit'
   lines[31] = 'second edit'
   await writeFile(target, lines.join('\n') + '\n')
+  await writeFile(other, lines.join('\n') + '\n')
   const tab = await open(file)
   let read = await preview(tab)
   assert.equal(read.canEditHunks, true)
   assert.deepEqual(navigate({ ...tab, revision: read.revision, direction: 1 }), { ok: true })
   assert.deepEqual(events.at(-1), { name: 'scm.navigate', payload: { repo, path: file, staged: false, direction: 1 } })
   await assert.rejects(hunk({ ...tab, revision: read.revision, index: 2, action: 'stage' }), { code: 'invalid_params' })
+  assert.deepEqual(await open('other.txt'), tab)
+  assert.equal((await preview(tab)).canEditHunks, true)
+  await assert.rejects(hunk({ ...tab, revision: read.revision, index: 0, action: 'stage' }), { code: 'unavailable' })
+  assert.equal(await run(['diff', '--cached']), '')
+  await open(file)
+  read = await preview(tab)
   lines[31] = 'changed outside Orca'
   await writeFile(target, lines.join('\n') + '\n')
   await assert.rejects(hunk({ ...tab, revision: read.revision, index: 0, action: 'stage' }), { code: 'conflict' })
@@ -512,7 +541,7 @@ test('hunk actions apply only the selected current hunk of tracked text', async 
   await assert.rejects(hunk({ ...staged, revision: stagedDiff.revision, index: 0, action: 'discard' }), { code: 'invalid_params' })
   assert.deepEqual(await hunk({ ...staged, revision: stagedDiff.revision, index: 0, action: 'unstage' }), { ok: true })
   assert.equal(await run(['diff', '--cached']), '')
-  assert.match(await run(['diff']), /\+first edit/)
+  assert.match(await run(['--literal-pathspecs', 'diff', '--', file]), /\+first edit/)
 
   await writeFile(target, Buffer.from([65, 0, 66, 10]))
   assert.equal((await preview(tab)).canEditHunks, undefined)
@@ -610,8 +639,8 @@ test('preview context uses the current 67,000-line new side across staging and s
   assert.equal(clean.lineCount, undefined)
   await writeFile(path.join(repo, 'second.txt'), 'selected without newline')
   const secondTab = await open('second.txt')
-  assert.notEqual(secondTab.id, workingTab.id)
-  assert.throws(() => context({ ...removed, ...workingTab, start: 1, count: 1 }), { code: 'unavailable' })
+  assert.deepEqual(secondTab, workingTab)
+  assert.throws(() => context({ ...clean, ...workingTab, start: 1, count: 1 }), { code: 'unavailable' })
   const selected = await preview(secondTab)
   assert.equal(selected.lineCount, 1)
   assert.deepEqual(context({ ...selected, ...secondTab, start: 1, count: 1 }), { lines: ['selected without newline'] })

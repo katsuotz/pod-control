@@ -119,6 +119,7 @@
       }
       .msgbox { position: relative; }
       .msgbox textarea { padding-right: 28px; }
+      .msgbox textarea::placeholder { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
       .msgbox textarea[aria-invalid="true"] { border-color: var(--danger); outline-color: var(--danger); }
       .message-error { display: none; color: var(--danger); font-size: 12px; margin: 3px 2px 0; }
       .msgbox textarea[aria-invalid="true"] + .message-error { display: block; }
@@ -126,14 +127,15 @@
       .commitrow { display: flex; margin: 4px 0; }
       .commitrow button { background: var(--accent); color: var(--accent-fg); border: 0; padding: 3px 6px; display: flex; align-items: center; justify-content: center; gap: 6px; }
       .commitrow button:hover:not(:disabled) { filter: brightness(1.1); }
+      .commitrow button:focus-visible { outline-color: var(--accent-fg); outline-offset: -3px; }
       .commitrow .main { flex: 1; border-radius: var(--radius) 0 0 var(--radius); }
       .commitrow .more { border-radius: 0 var(--radius) var(--radius) 0; border-left: 1px solid color-mix(in srgb, var(--accent-fg) 35%, transparent); padding: 4px 6px; }
 
-      .group { display: flex; align-items: center; gap: 4px; padding: 2px 2px 2px 0; font-size: 12px; font-weight: 600; border-radius: 4px; }
-      .group:hover { background: var(--soft); }
+      .group { display: flex; align-items: center; gap: 4px; padding-right: 2px; font-size: 12px; font-weight: 600; }
       ul { list-style: none; margin: 0; padding: 0; }
-      li > .acts, .group .acts { display: none; flex-shrink: 0; }
-      li:hover > .acts, li:focus-within > .acts, .group:hover .acts, .group:focus-within .acts { display: flex; }
+      .acts { display: flex; flex-shrink: 0; }
+      li > .acts { align-self: center; opacity: 0; }
+      li:hover > .acts, li:focus-within > .acts { opacity: 1; }
       li.folder > details > summary { display: flex; align-items: center; gap: 4px; min-height: 22px; padding: 0 2px; border-radius: 4px; list-style: none; cursor: pointer; }
       li.folder > details > summary::-webkit-details-marker { display: none; }
       li.folder > details > summary:hover { background: var(--soft); }
@@ -156,8 +158,6 @@
       li.commit .s { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
       li.commit .h { font: 11px var(--mono); color: color-mix(in srgb, var(--fg) 72%, transparent); flex-shrink: 0; }
       li.commit:hover { background: var(--hover); }
-      li.commit > .acts { display: flex; align-self: center; opacity: 0; }
-      li.commit:hover > .acts, li.commit:focus-within > .acts { opacity: 1; }
       .cinfo { position: relative; padding: 4px 6px 7px var(--indent); font-size: 12px; }
       .cinfo .msg { white-space: pre-wrap; overflow-wrap: anywhere; margin-bottom: 4px; }
       .cinfo .who { color: var(--muted); font-size: 11px; margin-bottom: 4px; overflow-wrap: anywhere; }
@@ -289,8 +289,11 @@
       dialog.qpbox[open] { display: flex; flex-direction: column; gap: 12px; }
       dialog.qpbox::backdrop { background: transparent; }
       .qpbox .ask { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; overflow: auto; }
-      .qpbox .btns { display: flex; flex: none; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
-      .qpbox .ok { background: var(--accent); border-color: var(--accent); color: #fff; }
+      .qpbox .btns { display: flex; flex: none; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
+      .btns button { min-height: 26px; padding-inline: 10px; }
+      .btns button:focus-visible { outline-offset: 2px; }
+      .btns button:not(.ok):hover { background: var(--hover); }
+      .btns .ok { background: var(--accent); border-color: var(--accent); color: var(--accent-fg); font-weight: 600; }
       .qpbox pre { margin: 0; max-height: 70vh; overflow: auto; font: 11px/1.45 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
       .qpbox pre .cmd { color: var(--accent); }
       .qpbox pre .bad { color: var(--danger); }
@@ -1179,7 +1182,7 @@
         row.dataset.diff = ''
         row.dataset.group = base ? `${repo.path}|${hash}|${base}` : `${repo.path}|${hash}`
         row.dataset.path = f.path
-        button.addEventListener('click', (e) => previewOnClick(e, row, (pinned) => {
+        button.addEventListener('click', (e) => previewOnClick(e, (pinned) => {
           if (row.isConnected && !row.closest('[hidden]') && canOpen()) return openDiff(repo, f, { hash, ...(base ? { base } : {}), pinned })
         }))
       }
@@ -1196,24 +1199,18 @@
         return row
       }
       function cancelPreview() {
-        if (pendingPreview) clearTimeout(pendingPreview.timer)
+        clearTimeout(pendingPreview)
         pendingPreview = null
       }
-      function previewOnClick(e, row, open) {
-        const { group, path } = row.dataset
-        const prior = pendingPreview?.group === group && pendingPreview?.path === path ? pendingPreview : null
+      function previewOnClick(e, open) {
         cancelPreview()
         if (e.detail === 0) return open(false)
-        if (e.detail > 1 || (prior && e.timeStamp - prior.time < 500)) {
-          return prior?.request ? prior.request.then(() => open(true)) : open(true)
-        }
-        // Coalesce quick double-clicks before asking Orca to open the preview.
-        const preview = { group, path, time: e.timeStamp, request: null }
-        preview.timer = setTimeout(() => {
-          preview.request = open(false)
-          if (!preview.request && pendingPreview === preview) pendingPreview = null
-        }, 200)
-        pendingPreview = preview
+        if (e.detail > 1) return open(true)
+        // Keep the current preview intact until the double-click window closes.
+        pendingPreview = setTimeout(() => {
+          pendingPreview = null
+          open(false)
+        }, 500)
       }
       const workingRows = (list = $('repos')) => [...list.querySelectorAll('li.working')].filter((row) => !row.closest('details:not([open])'))
       function updateSelection() {
@@ -1383,7 +1380,7 @@
             name.focus()
             if (e.metaKey || e.ctrlKey || e.shiftKey) { cancelPreview(); select(f, e); return }
             selectOnly(row)
-            previewOnClick(e, row, open)
+            previewOnClick(e, open)
           })
           name.addEventListener('keydown', (e) => {
             if (e.altKey || (e.key !== 'ArrowUp' && e.key !== 'ArrowDown')) return
@@ -2447,11 +2444,7 @@
           if (!restoringRepoFocus) selectHistoryRepo(e.target.closest('details.repo')?.dataset.repo)
         }, true)
       }
-      document.addEventListener('pointerdown', (e) => {
-        if (!pendingPreview) return
-        const row = e.target.closest('[data-diff]')
-        if (row?.dataset.group !== pendingPreview.group || row?.dataset.path !== pendingPreview.path || e.target.closest('.acts')) cancelPreview()
-      }, true)
+      document.addEventListener('pointerdown', cancelPreview, true)
       document.addEventListener('keydown', (e) => {
         if (e.defaultPrevented || menuEl || document.querySelector('.qp')) return
         if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && (e.key === 'ArrowDown' || e.key === 'ArrowUp') && !e.target.closest?.('input, textarea')) {

@@ -93,7 +93,8 @@ test('image chunks read binary working and indexed sides at exact byte offsets',
   const historical = await open(file, { hash: root })
   assert.equal(historical.image.before, null)
   assert.deepEqual(await bytes(historical, 'after'), base)
-  await assert.rejects(chunk(staged, 'after'), { code: 'unavailable' })
+  assert.notEqual(historical.id, staged.id)
+  assert.deepEqual(await bytes(staged, 'after'), working)
 })
 
 test('image previews follow renames, comparison trees, and deleted sides', async t => {

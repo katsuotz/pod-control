@@ -940,9 +940,11 @@ export default function activate(orca, showDiff = showDiffTab) {
       if (!initial.entry) throw fail('unavailable', 'This change is no longer available. Refresh the changes list.')
       selection = { repo, file, staged: !!staged, orig: initial.entry.orig, initial }
     }
-    const identity = review ? [dir, repo, null, commit] : [dir, repo, file]
+    const changesPreview = !commit && !pinned && selection.initial.entry.status !== '!'
+    const identity = changesPreview ? [dir] : review ? [dir, repo, null, commit] : [dir, repo, file]
     if (pinned) identity.push(commit ?? !!staged, ...(base ? [base] : []))
-    const label = review ? 'Commit ' + commit.slice(0, 8) : path.basename(file).replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')
+    const label = changesPreview ? 'Changes'
+      : review ? 'Commit ' + commit.slice(0, 8) : path.basename(file).replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')
     const scope = commit ? commit.slice(0, 7) : staged ? 'staged' : 'working'
     const { id, target } = await diffDocument(dir, identity, label, (pinned ? ' (' + scope + ')' : '') + '.orcadiff')
     if (current !== workspaceId || dir !== root) throw fail('unavailable', 'Workspace changed. Select the file again.')
@@ -966,6 +968,14 @@ export default function activate(orca, showDiff = showDiffTab) {
     if (!cached) return
     previewCacheBytes -= cached.bytes
     previewCache.delete(id)
+  }
+
+  function invalidateEditedPreview(id, selection) {
+    const current = previews.get(id)
+    if (!current || current.commit || workspaceId !== selection.workspaceId || current.workspaceId !== selection.workspaceId ||
+      current.repo !== selection.repo || current.file !== selection.file) return
+    dropPreview(id)
+    orca.panels.post('scm.changed', { id })
   }
 
   function cachePreview(id, cached) {
@@ -1282,8 +1292,7 @@ export default function activate(orca, showDiff = showDiffTab) {
       const replacement = replaceConflictBlock(contents, blocks[index], choice, text)
       if (Buffer.byteLength(replacement) > MAX_PREVIEW_SIZE) throw fail('invalid_params', 'The resolved file is too large.')
       await updateConflictFile(id, selection, cached, replacement, markMutation)
-      dropPreview(id)
-      orca.panels.post('scm.changed', { id })
+      invalidateEditedPreview(id, selection)
     })
   })
 
@@ -1324,8 +1333,7 @@ export default function activate(orca, showDiff = showDiffTab) {
       if (!hunk) throw fail('invalid_params', 'These lines cannot be applied on their own.')
       if (selectedPreview(id) !== selection) throw fail('conflict', 'The selected file changed. Refresh the diff.')
       await applyHunk(run, header, hunk, action)
-      dropPreview(id)
-      orca.panels.post('scm.changed', { id })
+      invalidateEditedPreview(id, selection)
     })
   })
 

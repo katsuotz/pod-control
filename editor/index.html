@@ -1258,7 +1258,7 @@
       try {
         const params = preview ? { id: state.id, revision: preview.revision } : { id: state.id };
         const result = await host.plugin.request('scm.preview', params);
-        if (state !== requestState) return;
+        if (state !== requestState || state.refreshQueued) return;
         if (!result.unchanged) {
           if (preview?.conflicts && patch.querySelector('.conflict textarea')) {
             fields.error.dataset.operation = 'conflict';
@@ -1267,14 +1267,14 @@
           }
           const next = fullView && sameFile(result) && result.truncated && result.patchLength
             ? await completePatch(result, state) : result;
-          if (next && state === requestState) {
+          if (next && state === requestState && !state.refreshQueued) {
             if (reviewPicker.open && next.review?.index !== preview?.review?.index) reviewPicker.close();
             renderPreview(next);
           }
         }
         if (fields.error.dataset.operation === 'refresh') setNotice(fields.error, '');
       } catch (error) {
-        if (state !== requestState) return;
+        if (state !== requestState || state.refreshQueued) return;
         if (preview) {
           fields.error.dataset.operation = 'refresh';
           setNotice(fields.error, `Could not refresh diff. ${error.message}`);

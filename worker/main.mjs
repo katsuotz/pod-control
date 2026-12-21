@@ -22,6 +22,7 @@ const MAX_REPOS = 50
 const MAX_DIFF = 200_000
 const MAX_PREVIEW_SIZE = 12 * 1024 * 1024
 const MAX_PREVIEW_CACHE = 64 * 1024 * 1024
+const PREPARED_PREVIEW_TTL = 1_500
 const CONTEXT_PAGE = 128
 const MAX_OUTPUT = 300
 const STATUS_METADATA_TTL = 30_000
@@ -924,17 +925,9 @@ export default function activate(orca, showDiff = showDiffTab) {
     return { id, target }
   }
 
-  async function currentChange(repo, file, staged, orig) {
-    checkRepo(repo)
-    const paths = checkPaths(repo, orig ? [orig, file] : [file])
-    const result = await git(repo, ['--literal-pathspecs', 'status', '--porcelain=v2', '-z', '--untracked-files=all', '--', ...paths])
-    if (result.code !== 0) throw fail('action_failed', result.stderr.trim() || 'Could not read Git status.')
-    const state = parseStatus(result.stdout, { includeIndex: true })
-    const entry = (staged ? state.staged : [...state.changes, ...state.conflicts]).find(f => f.path === file)
-    return { entry, status: result.stdout }
-  }
-
   let opening = Promise.resolve()
+  let preparedDiff
+  let previewBeforeClick
   function queueOpen(open) {
     const request = opening.then(open)
     opening = request.catch(() => {})
@@ -943,20 +936,98 @@ export default function activate(orca, showDiff = showDiffTab) {
   orca.panels.handle('scm.openDiff', params => queueOpen(() => openDiff(params)))
   orca.panels.handle('scm.openReview', ({ repo, hash } = {}) => queueOpen(() => openDiff({ repo, hash }, true)))
 
-  async function openDiff({ repo, path: file, staged = false, pinned = false, orig, hash: commitHash, base: baseHash } = {}, review = false) {
-    checkRepo(repo)
-    if (!review) checkPaths(repo, orig == null ? [file] : [file, orig])
+  function previewWorkspace(repo) {
     const dir = root
     const current = workspaceId
     if (!current || (repo !== dir && !safeRelPath(dir, path.relative(dir, repo)))) {
       throw fail('unavailable', 'Open the folder containing this repository.')
     }
+    return { dir, current }
+  }
+
+  function prepareKey({ repo, file, staged, orig }, dir, current) {
+    return JSON.stringify([dir, current, repo, file, staged, orig ?? null])
+  }
+
+  async function readPreparedDiff(selection, untracked, dir, current, started) {
+    const source = await previewSource(selection, { expectUntracked: untracked, localOnly: true })
+    if (performance.now() - started >= PREPARED_PREVIEW_TTL || workspaceId !== current || root !== dir ||
+      !source.available || !source.reusable || source.change.status === '!' || imagePlan(source.change)) return null
+    const patch = await diffText(source.change, MAX_PREVIEW_SIZE + 1, true)
+    const context = patch.length <= MAX_PREVIEW_SIZE ? await previewContext(source, patch, true) : null
+    return { key: source.key, patch, context }
+  }
+
+  orca.panels.handle('scm.previewActive', ({ id, token }) => {
+    const probe = preparedDiff?.probe
+    if (probe && probe.id === id && probe.token === token) probe.active = true
+    return { ok: true }
+  })
+
+  orca.panels.handle('scm.prepareDiff', async ({ repo, path: file, staged = false, orig, untracked = false } = {}) => {
+    checkRepo(repo)
+    checkPaths(repo, orig == null ? [file] : [file, orig])
+    const { dir, current } = previewWorkspace(repo)
+    if (imagePlan({ path: file, orig })) return { ok: false }
+    const selection = { repo, file, staged: !!staged, orig }
+    const key = prepareKey(selection, dir, current)
+    if (preparedDiff?.key === key && performance.now() - preparedDiff.started < PREPARED_PREVIEW_TTL) {
+      return { ok: !!await preparedDiff.result }
+    }
+    if (preparedDiff?.pending) return { ok: false }
+    clearTimeout(preparedDiff?.expiry)
+    const preparation = { key, started: performance.now(), pending: true }
+    preparation.expiry = setTimeout(() => {
+      preparation.expired = true
+      if (preparedDiff === preparation && !preparation.pending) preparedDiff = undefined
+    }, PREPARED_PREVIEW_TTL).unref()
+    preparation.result = readPreparedDiff(selection, untracked === true, dir, current, preparation.started)
+      .then(result => !preparation.expired && performance.now() - preparation.started < PREPARED_PREVIEW_TTL ? result : null,
+        () => null).finally(() => {
+        preparation.pending = false
+        if (preparation.expired && preparedDiff === preparation) preparedDiff = undefined
+      })
+    preparedDiff = preparation
+    // A saved document survives closing the tab. Ask the editor while Git reads the patch.
+    const id = hash(JSON.stringify([dir]))
+    if (previews.get(id)?.workspaceId === current) {
+      const token = randomUUID()
+      preparation.probe = { id, token }
+      orca.panels.post('scm.previewProbe', { id, token })
+    }
+    const ok = !!await preparation.result
+    return ok && preparation.probe?.active ? { ok, shared: true } : { ok }
+  })
+
+  async function takePreparedDiff(selection, dir, current) {
+    const preparation = preparedDiff
+    if (!preparation || preparation.key !== prepareKey(selection, dir, current)) return null
+    const remaining = PREPARED_PREVIEW_TTL - (performance.now() - preparation.started)
+    if (remaining <= 0) return null
+    let timeout
+    const result = preparation.pending
+      ? await Promise.race([preparation.result, new Promise(resolve => { timeout = setTimeout(resolve, remaining, null) })])
+      : await preparation.result
+    clearTimeout(timeout)
+    if (preparedDiff === preparation && !preparation.pending) {
+      clearTimeout(preparation.expiry)
+      preparedDiff = undefined
+    }
+    return result
+  }
+
+  async function openDiff({ repo, path: file, staged = false, pinned = false, orig, untracked = false, click,
+    hash: commitHash, base: baseHash } = {}, review = false) {
+    checkRepo(repo)
+    if (!review) checkPaths(repo, orig == null ? [file] : [file, orig])
+    const { dir, current } = previewWorkspace(repo)
     if (baseHash != null && commitHash == null) throw fail('invalid_params', 'Select a commit to compare.')
     const [commit, base] = await Promise.all([
       commitHash == null && !review ? null : checkCommit(repo, commitHash),
       baseHash == null ? null : checkCommit(repo, baseHash)
     ])
     let selection
+    let prepared
     if (review) {
       const [meta, files] = await Promise.all([readCommitMeta(repo, commit), commitFiles(repo, commit)])
       if (!files.length) return { empty: true }
@@ -968,20 +1039,46 @@ export default function activate(orca, showDiff = showDiffTab) {
         : 'This file does not change in the selected commit.')
       selection = { repo, file, commit, change }
     } else {
-      const initial = await currentChange(repo, file, staged, orig)
-      if (!initial.entry) throw fail('unavailable', 'This change is no longer available. Refresh the changes list.')
-      selection = { repo, file, staged: !!staged, orig: initial.entry.orig, initial }
+      const working = { repo, file, staged: !!staged, orig }
+      prepared = await takePreparedDiff(working, dir, current)
+      if (current !== workspaceId || dir !== root) throw fail('unavailable', 'Workspace changed. Select the file again.')
+      // Read the current source after the prepared patch so opening uses the same verification as a fresh diff.
+      const initial = await previewSource(working, { expectUntracked: untracked === true })
+      if (!initial.available) throw fail('unavailable', 'This change is no longer available. Refresh the changes list.')
+      selection = { ...working, orig: initial.change.orig, initial }
     }
-    const changesPreview = !commit && !pinned && selection.initial.entry.status !== '!'
+    const changesPreview = !commit && !pinned && selection.initial.change.status !== '!'
     const identity = changesPreview ? [dir] : review ? [dir, repo, null, commit] : [dir, repo, file]
     if (pinned) identity.push(commit ?? !!staged, ...(base ? [base] : []))
     const label = changesPreview ? 'Changes'
       : review ? 'Commit ' + commit.slice(0, 8) : path.basename(file).replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')
     const scope = commit ? commit.slice(0, 7) : staged ? 'staged' : 'working'
+    if (current !== workspaceId || dir !== root) throw fail('unavailable', 'Workspace changed. Select the file again.')
     const { id, target } = await diffDocument(dir, identity, label, (pinned ? ' (' + scope + ')' : '') + '.orcadiff')
     if (current !== workspaceId || dir !== root) throw fail('unavailable', 'Workspace changed. Select the file again.')
     dropPreview(id)
-    previews.set(id, { ...selection, workspaceId: current, token: randomUUID() })
+    selection.workspaceId = current
+    selection.token = randomUUID()
+    if (changesPreview) {
+      const previous = previews.get(id)
+      previewBeforeClick = click && previous?.workspaceId === current ? { click, id, previous, selection } : null
+    } else if (pinned && click && click === previewBeforeClick?.click) {
+      const shared = previewBeforeClick
+      previewBeforeClick = null
+      if (shared.selection === previews.get(shared.id) && shared.selection.workspaceId === current &&
+        shared.selection.repo === repo && shared.selection.file === file && shared.selection.staged === !!staged) {
+        // The second click arrived after the shared preview was already shown.
+        const { repo, file, staged, orig } = shared.previous
+        previews.set(shared.id, { repo, file, staged, orig, workspaceId: current, token: randomUUID() })
+        dropPreview(shared.id)
+        orca.panels.post('scm.changed', { id: shared.id })
+      }
+    }
+    previews.set(id, selection)
+    if (prepared && selection.initial.reusable && prepared.key === selection.initial.key) {
+      storePreview(id, selection, selection.initial, prepared)
+      selection.initial = undefined
+    }
     orca.panels.post('scm.changed', { id })
     return showDiff(target)
   }
@@ -1019,19 +1116,24 @@ export default function activate(orca, showDiff = showDiffTab) {
     previewCacheBytes += cached.bytes
   }
 
-  async function previewSource(selection, initial, prefetchAttributes = false) {
-    const { repo, file, staged, orig } = selection
-    const readAttributes = () => git(repo, ['check-attr', '-z', '--all', '--', file])
-    const [{ entry, status }, prefetched] = await Promise.all([
-      initial ?? currentChange(repo, file, staged, orig),
-      prefetchAttributes ? readAttributes() : null
+  async function previewSource({ repo, file, staged, orig }, { expectUntracked, localOnly } = {}) {
+    checkRepo(repo)
+    const paths = checkPaths(repo, orig ? [orig, file] : [file])
+    const flags = localOnly ? ['--no-lazy-fetch'] : []
+    const readAttributes = () => git(repo, [...flags, 'check-attr', '-z', '--all', '--', file])
+    const [result, prefetched, fileOnDisk] = await Promise.all([
+      git(repo, [...flags, '--literal-pathspecs', 'status', '--porcelain=v2', '-z', '--untracked-files=all', '--', ...paths]),
+      expectUntracked ? null : readAttributes(),
+      staged ? null : workingFile(repo, file)
     ])
+    if (result.code !== 0) throw fail('action_failed', result.stderr.trim() || 'Could not read Git status.')
+    const status = result.stdout
+    const state = parseStatus(status, { includeIndex: true })
+    const entry = (staged ? state.staged : [...state.changes, ...state.conflicts]).find(f => f.path === file)
     const { head, index, modes, conflictOids, ...details } = entry ?? {}
     const fromDisk = !!entry && !staged && entry.status !== 'D'
-    const [disk, attributeResult] = await Promise.all([
-      fromDisk ? workingFile(repo, file) : null,
-      entry && !entry.untracked ? prefetched ?? readAttributes() : null
-    ])
+    const disk = fromDisk ? fileOnDisk : null
+    const attributeResult = entry && !entry.untracked ? prefetched ?? await readAttributes() : null
     const attributes = attributeResult?.code === 0 ? attributeResult.stdout : null
     return {
       change: { repo, path: file, staged, ...details, untracked: !!entry?.untracked },
@@ -1129,11 +1231,10 @@ export default function activate(orca, showDiff = showDiffTab) {
   async function refreshPreview(id, selection, { verify = false, previous = selection } = {}) {
     const initial = verify ? undefined : selection.initial
     selection.initial = undefined
-    const displayed = !verify && !initial ? previewCache.get(id)?.response : null
-    const prefetchAttributes = Boolean(displayed?.status && !displayed.untracked)
+    const displayed = previewCache.get(id)?.response
     const source = selection.commit ? { change: selection.change, available: true, reusable: true,
       key: JSON.stringify([selection.change.base, selection.commit, selection.file]) }
-      : await previewSource(selection, initial, prefetchAttributes)
+      : initial ?? await previewSource(selection, { expectUntracked: displayed?.untracked })
     if (selectedPreview(id) !== previous) throw fail('unavailable', 'The selected file changed. Refresh the diff.')
     const existing = previewCache.get(id)
     if (!verify && source.reusable && existing?.reusable && existing.key === source.key) {
@@ -1155,11 +1256,18 @@ export default function activate(orca, showDiff = showDiffTab) {
       complete ? previewContext(source, patch, Boolean(plan)) : null,
       previewConflicts(source)
     ])
-    if (!selection.commit && source.available && (await previewSource(selection)).key !== source.key) {
+    if (!selection.commit && source.available &&
+      (await previewSource(selection, { expectUntracked: source.change.untracked })).key !== source.key) {
       if (initial) return refreshPreview(id, selection)
       throw fail('unavailable', 'The file changed while reading the diff. Refresh the diff.')
     }
     if (selectedPreview(id) !== previous) throw fail('unavailable', 'The selected file changed. Refresh the diff.')
+    if (previous !== selection) previews.set(id, selection)
+    return storePreview(id, selection, source, { patch, context, conflict, images })
+  }
+
+  function storePreview(id, selection, source, { patch, context, conflict, images }) {
+    const complete = patch.length <= MAX_PREVIEW_SIZE
     const truncated = patch.length > MAX_DIFF
     const patchLength = truncated && complete ? patch.length : undefined
     const image = images ? { before: images.before?.info ?? null, after: images.after?.info ?? null } : null
@@ -1179,7 +1287,6 @@ export default function activate(orca, showDiff = showDiffTab) {
     const cached = { key: source.key, response, context, conflict, images, patch: complete ? patch : '', bytes,
       reusable: !images?.before?.retry && !images?.after?.retry }
     if (selection.review) selection.revision = response.revision
-    if (previous !== selection) previews.set(id, selection)
     cachePreview(id, cached)
     return cached
   }

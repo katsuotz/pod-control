@@ -1378,6 +1378,9 @@
       host.settings.onDidChange(({ key }) => { if (key === 'syntaxTheme') void readTheme(); });
       void readTheme();
       host.document.onDidChange(readDocument);
+      host.plugin.on('scm.previewProbe', ({ id, token }) => {
+        if (id === requestState?.id) void host.plugin.request('scm.previewActive', { id, token }).catch(() => {});
+      });
       host.plugin.on('scm.changed', ({ id, revision }) => {
         if (id !== requestState?.id || (revision && (requestState.reviewing || revision === preview?.revision))) return;
         void refresh(requestState, true);

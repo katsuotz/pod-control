@@ -154,6 +154,92 @@ async function previewRepo(t) {
   return { repo, handlers, events, run, open: (file, options) => handlers['scm.openDiff']({ repo, path: file, ...options }) }
 }
 
+test('prepared diffs reuse one patch across pinning and verify the current file before opening', async t => {
+  const { repo, handlers, events, run, open } = await previewRepo(t)
+  const { 'scm.prepareDiff': prepare, 'scm.preview': preview } = handlers
+  const file = 'prepared.js'
+  const absolute = path.join(repo, file)
+  await writeFile(absolute, 'const value = 1\n')
+  await run(['add', '--', file])
+  await run(['commit', '-qm', 'initial'])
+  await writeFile(absolute, 'const value = 2\n')
+
+  const trace = path.join(repo, '.git', 'preview.trace')
+  const previousTrace = process.env.GIT_TRACE
+  process.env.GIT_TRACE = trace
+  t.after(() => {
+    if (previousTrace === undefined) delete process.env.GIT_TRACE
+    else process.env.GIT_TRACE = previousTrace
+  })
+
+  assert.deepEqual(await prepare({ repo, path: file, untracked: true }), { ok: true })
+  assert.equal(events.some(event => event.name === 'scm.changed'), false)
+  const pinned = await open(file, { pinned: true })
+  const first = await preview(pinned)
+  assert.equal(first.untracked, false)
+  assert.match(first.text, /\+const value = 2/)
+  const commands = [...(await readFile(trace, 'utf8')).matchAll(/built-in: git (?:--[\w-]+ )*(status|check-attr|diff) /g)]
+  assert.deepEqual(commands.map(match => match[1]).sort(), ['check-attr', 'check-attr', 'check-attr', 'diff', 'status', 'status', 'status'])
+  assert.deepEqual(await preview({ ...pinned, revision: first.revision }), { unchanged: true })
+
+  await prepare({ repo, path: file })
+  await writeFile(absolute, 'const value = 3\n')
+  const live = await preview(await open(file))
+  assert.match(live.text, /\+const value = 3/)
+  assert.doesNotMatch(live.text, /\+const value = 2/)
+  assert.notEqual(live.revision, first.revision)
+
+  const indexBlob = (await run(['hash-object', '-w', '--stdin'], { input: 'const value = 2\n' })).trim()
+  assert.deepEqual(await prepare({ repo, path: file }), { ok: true })
+  const working = await open(file)
+  await run(['update-index', '--cacheinfo', `100644,${indexBlob},${file}`])
+  const afterIndexChange = await preview(working)
+  assert.match(afterIndexChange.text, /^-const value = 2$/m)
+  assert.match(afterIndexChange.text, /^\+const value = 3$/m)
+
+  await prepare({ repo, path: file })
+  await run(['add', '--', file])
+  await assert.rejects(open(file), /no longer available/)
+  assert.match((await preview(await open(file, { staged: true }))).text, /\+const value = 3/)
+  await assert.rejects(prepare({ repo, path: '../another-file' }), /Bad file path/)
+})
+
+test('a late double click restores the shared file and pinned previews pick up edits during open', async t => {
+  const { repo, handlers, events, run, open } = await previewRepo(t)
+  const { 'scm.prepareDiff': prepare, 'scm.preview': preview, 'scm.previewActive': acknowledge } = handlers
+  const first = 'first.js'
+  const second = 'second.js'
+  const target = path.join(repo, second)
+  await writeFile(path.join(repo, first), 'original\n')
+  await writeFile(target, 'original\n')
+  await run(['add', '.'])
+  await run(['commit', '-qm', 'initial'])
+  await writeFile(path.join(repo, first), 'first edit\n')
+  await writeFile(target, 'second edit\n')
+
+  const shared = await open(first)
+  assert.equal((await preview(shared)).path, first)
+  const pending = prepare({ repo, path: second })
+  const probe = events.at(-1)
+  assert.equal(probe.name, 'scm.previewProbe')
+  assert.equal(probe.payload.id, shared.id)
+  await acknowledge(probe.payload)
+  assert.deepEqual(await open(second, { click: 3 }), shared)
+  assert.deepEqual(await pending, { ok: true, shared: true })
+  assert.equal((await preview(shared)).path, second)
+  const pin = await open(second, { click: 3, pinned: true })
+  assert.notEqual(pin.id, shared.id)
+  assert.equal((await preview(shared)).path, first)
+  assert.equal((await preview(pin)).path, second)
+
+  const closed = prepare({ repo, path: second })
+  await acknowledge(probe.payload)
+  assert.deepEqual(await closed, { ok: true })
+  await open(second, { pinned: true })
+  await writeFile(target, 'changed while opening\n')
+  assert.match((await preview(pin)).text, /\+changed while opening/)
+})
+
 test('status keeps working changes live and refreshes discovery and metadata on demand', async t => {
   const { repo, handlers, events, run } = await previewRepo(t)
   const status = handlers['scm.status']

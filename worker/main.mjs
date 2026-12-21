@@ -490,7 +490,7 @@ export default function activate(orca, showDiff = showDiffTab) {
 
   // `skip`: repositories the panel already has and doesn't need fresh (collapsed ones between full
   // checks); they come back as { path, stale: true } so big folders don't run git everywhere each poll.
-  orca.panels.handle('scm.status', async ({ skip, force = false } = {}) => {
+  orca.panels.handle('scm.status', async ({ skip, force = false, refreshRepos = [] } = {}) => {
     const request = ++statusRequest
     const workspace = await focusedWorkspace().catch(() => null)
     if (!workspace?.path || workspace.remote) {
@@ -507,7 +507,8 @@ export default function activate(orca, showDiff = showDiffTab) {
     const dir = await realpath(workspace.path).catch(() => workspace.path)
     const found = await discoverRepos(dir, depth, force === true)
     const skipped = new Set(!force && Array.isArray(skip) ? skip : [])
-    const repos = await Promise.all(found.map(r => skipped.has(r) ? { path: r, stale: true } : repoStatus(r, force === true)))
+    const refreshed = new Set(refreshRepos)
+    const repos = await Promise.all(found.map(r => skipped.has(r) ? { path: r, stale: true } : repoStatus(r, force === true || refreshed.has(r))))
     if (request === statusRequest) {
       root = dir
       workspaceId = workspace.id ?? null

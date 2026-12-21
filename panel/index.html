@@ -134,6 +134,7 @@
       .commitrow .main:disabled + .more:enabled:focus-visible { outline-color: var(--accent); }
 
       .group { display: flex; align-items: center; gap: 4px; padding-right: 2px; font-size: 12px; font-weight: 600; }
+      .body > [inert] button { opacity: 0.45; }
       ul { list-style: none; margin: 0; padding: 0; }
       .acts { display: flex; flex-shrink: 0; }
       li > .acts { align-self: center; opacity: 0; }
@@ -422,6 +423,10 @@
       let statusWorkspaceVersion = 0
       // ⌘/Ctrl+click and Shift+click select several files in one group; row actions then apply to all.
       let selection = { group: '', paths: new Set(), anchor: null }
+      let selectedRows = new Set()
+      const fileGroups = new Map()
+      const repoCards = new Map()
+      const repoSignatures = new WeakMap()
       let pendingPreview = null
       let previewClick = 0
       const openCommits = new Set() // `${repo}|${hash}` expanded in the history list
@@ -430,7 +435,6 @@
       const openWorkingDiff = new WeakMap()
       let fileView = 'list'
       let data = null
-      let lastJson = ''
       let cloning = false
       let onlyChanged = false       // filter: hide clean repositories
       const generating = new Map()  // repo -> agent writing its commit message
@@ -1268,21 +1272,27 @@
       }
       const workingRows = (list = $('repos')) => [...list.querySelectorAll('li.working')].filter((row) => !row.closest('details:not([open])'))
       function updateSelection() {
-        const rows = $('repos').querySelectorAll('li.working')
-        for (const row of rows) {
-          row.classList.toggle('sel', !row.closest('details:not([open])') && row.dataset.group === selection.group && selection.paths.has(row.dataset.path))
+        const rows = fileGroups.get(selection.group)?.rows
+        const next = new Set()
+        for (const path of selection.paths) {
+          const row = rows?.get(path)?.row
+          if (row?.isConnected && !row.closest('details:not([open])')) next.add(row)
         }
-        const count = [...rows].filter((row) => row.classList.contains('sel')).length
-        for (const row of rows) {
+        for (const row of new Set([...selectedRows, ...next])) {
+          const selected = next.has(row)
+          row.classList.toggle('sel', selected)
           const name = row.querySelector('.fname')
-          if (row.classList.contains('sel') && row.dataset.path === selection.anchor) name.setAttribute('aria-current', 'true')
+          if (selected && row.dataset.path === selection.anchor) name.setAttribute('aria-current', 'true')
           else name.removeAttribute('aria-current')
-          const suffix = row.classList.contains('sel') && count > 1 ? ` (${count} files)` : ''
+          const suffix = selected && next.size > 1 ? ` (${next.size} files)` : ''
           for (const button of row.querySelectorAll('[data-file-action]')) {
-            button.title = button.dataset.fileAction + suffix
+            const title = button.dataset.fileAction + suffix
+            if (button.title === title) continue
+            button.title = title
             button.setAttribute('aria-label', button.title)
           }
         }
+        selectedRows = next
       }
       function selectOnly(row) {
         const { group, path } = row.dataset
@@ -1311,40 +1321,62 @@
         return button
       }
 
-      function folderList(list, folders, group, path) {
-        const names = path.split('/').slice(0, -1)
+      function appendTree(list, files, group, rowFor, prefix = '') {
         const collapsed = filterQuery() ? filteredCollapsedFolders : collapsedFolders
-        let prefix = ''
-        for (const name of names) {
-          prefix += `${name}/`
-          const folder = prefix
-          if (!folders.has(folder)) {
-            const key = JSON.stringify([group, folder])
-            let open = !collapsed.has(key)
-            const contents = el('ul')
-            const summary = el('summary', { title: folder }, icon('chevron', 'chev'), FileIcons.folder(open), el('span', { className: 'folder-name', textContent: name }))
-            summary.dataset.folder = key
-            const details = el('details', { open }, summary, contents)
-            details.addEventListener('toggle', () => {
-              if (!details.isConnected || details.open === open) return
-              open = details.open
-              summary.querySelector('.explorer-icon').replaceWith(FileIcons.folder(open))
-              if (open) collapsed.delete(key)
-              else collapsed.add(key)
-              cancelPreview()
-              updateSelection()
-            })
-            list.append(el('li', { className: 'folder' }, details))
-            folders.set(folder, contents)
+        const entries = new Map()
+        for (const f of files) {
+          const slash = f.path.indexOf('/', prefix.length)
+          if (slash < 0) entries.set(f.path, f)
+          else {
+            const folder = f.path.slice(0, slash + 1)
+            if (!entries.has(folder)) entries.set(folder, [])
+            entries.get(folder).push(f)
           }
-          list = folders.get(folder)
         }
-        return list
+        for (const [folder, item] of entries) {
+          if (!Array.isArray(item)) {
+            list.append(rowFor(item))
+            continue
+          }
+          const key = JSON.stringify([group, folder])
+          let open = !collapsed.has(key)
+          const contents = el('ul')
+          const summary = el('summary', { title: folder }, icon('chevron', 'chev'), FileIcons.folder(open),
+            el('span', { className: 'folder-name', textContent: folder.slice(prefix.length, -1) }))
+          summary.dataset.folder = key
+          const details = el('details', { open }, summary, contents)
+          const fill = () => appendTree(contents, item, group, rowFor, folder)
+          if (open) fill()
+          details.addEventListener('toggle', () => {
+            if (!details.isConnected || details.open === open) return
+            open = details.open
+            summary.querySelector('.explorer-icon').replaceWith(FileIcons.folder(open))
+            if (open) {
+              collapsed.delete(key)
+              if (!contents.firstChild) fill()
+            } else collapsed.add(key)
+            cancelPreview()
+            updateSelection()
+          })
+          list.append(el('li', { className: 'folder' }, details))
+        }
       }
 
-      function fileGroup(repo, title, files, kind, q) {
-        const visibleFiles = files.filter((f) => fileMatches(f, q))
-        if (!visibleFiles.length) return null
+      function reconcileChildren(parent, children) {
+        const keep = new Set(children)
+        for (const child of Array.from(parent.children)) {
+          if (!keep.has(child)) child.remove()
+        }
+        let cursor = parent.firstElementChild
+        for (const child of children) {
+          if (child === cursor) cursor = cursor.nextElementSibling
+          else parent.insertBefore(child, cursor)
+        }
+      }
+
+      function createFileGroup(repo, title, kind) {
+        const rows = new Map()
+        let files, visibleFiles
         const staged = kind === 'staged'
         const acts = el('span', { className: 'acts' })
         // In a rebase git's "ours" is the branch being rebased onto and "theirs" is your commit.
@@ -1359,11 +1391,11 @@
           }
         }
         if (kind === 'conflicts') {
-          const all = files.map((f) => f.path)
+          const all = () => files.map((f) => f.path)
           acts.append(
-            ib('current', `Accept All Current (${sides.ours})`, accept(all, 'ours', true)),
-            ib('incoming', `Accept All Incoming (${sides.theirs})`, accept(all, 'theirs', true)),
-            ib('plus', 'Stage All Merge Changes (mark resolved)', () => run(repo, 'stage', { paths: all })))
+            ib('current', `Accept All Current (${sides.ours})`, () => accept(all(), 'ours', true)()),
+            ib('incoming', `Accept All Incoming (${sides.theirs})`, () => accept(all(), 'theirs', true)()),
+            ib('plus', 'Stage All Merge Changes (mark resolved)', () => run(repo, 'stage', { paths: all() })))
         } else if (staged) {
           acts.append(ib('minus', 'Unstage All Changes', () => run(repo, 'unstage')))
         } else {
@@ -1372,10 +1404,10 @@
             ib('plus', 'Stage All Changes', () => run(repo, 'stage'))
           )
         }
-        const count = visibleFiles.length === files.length ? String(files.length) : `${visibleFiles.length}/${files.length}`
-        const head = el('div', { className: 'group' }, el('span', { className: 'grow', textContent: title }), acts, el('span', { className: 'badge', textContent: count }))
+        const count = el('span', { className: 'badge' })
+        const head = el('div', { className: 'group' }, el('span', { className: 'grow', textContent: title }), acts, count)
         const list = el('ul')
-        const folders = new Map()
+        const element = el('div', {}, head, list)
         const group = `${repo.path}|${kind}`
         const picked = (f) => {
           if (selection.group !== group || !selection.paths.has(f.path) || selection.paths.size < 2) return [f]
@@ -1396,7 +1428,9 @@
           }
           updateSelection()
         }
-        for (const f of visibleFiles) {
+        function rowFor(f) {
+          const cached = rows.get(f.path)
+          if (cached) return cached.row
           const name = fileButton(f, fileView === 'list')
           const open = (pinned, click) => openDiff(repo, f, { staged, untracked: !!f.untracked, pinned, click })
           const fa = el('span', { className: 'acts' })
@@ -1451,10 +1485,49 @@
             openMenu(anchor, fileMenu(repo, f, () => { selectOnly(row); open(true) }))
           })
           row.append(name, fa, el('span', { className: `st ${f.status}`, textContent: f.status, title: stLabel }))
-          const destination = fileView === 'tree' ? folderList(list, folders, group, f.path) : list
-          destination.append(row)
+          rows.set(f.path, { row, file: f })
+          return row
         }
-        return el('div', {}, head, list)
+        let query, treeFilter
+        function update(nextRepo, nextFiles, q) {
+          repo = nextRepo
+          const filter = fileView === 'tree' ? filterQuery() : ''
+          if (files !== nextFiles || query !== q || treeFilter !== filter) {
+            if (files !== nextFiles) {
+              const byPath = new Map(nextFiles.map(f => [f.path, f]))
+              for (const [path, { file }] of rows) {
+                const current = byPath.get(path)
+                if (!current || file.status !== current.status || file.orig !== current.orig || file.untracked !== current.untracked) rows.delete(path)
+              }
+            }
+            files = nextFiles
+            query = q
+            treeFilter = filter
+            visibleFiles = q ? files.filter(f => fileMatches(f, q)) : files
+            count.textContent = visibleFiles.length === files.length ? String(files.length) : `${visibleFiles.length}/${files.length}`
+            if (fileView === 'tree') {
+              list.replaceChildren()
+              appendTree(list, visibleFiles, group, rowFor)
+            } else reconcileChildren(list, visibleFiles.map(rowFor))
+          }
+          element.inert = busyRepos.has(repo.path)
+          return visibleFiles.length ? element : null
+        }
+        return { path: repo.path, branch: repo.branch, state: repo.state, fileView, rows, update }
+      }
+
+      function fileGroup(repo, title, files, kind, q) {
+        const key = `${repo.path}|${kind}`
+        if (!files.length) {
+          fileGroups.delete(key)
+          return null
+        }
+        let view = fileGroups.get(key)
+        if (!view || view.fileView !== fileView || view.branch !== repo.branch || view.state !== repo.state) {
+          view = createFileGroup(repo, title, kind)
+          fileGroups.set(key, view)
+        }
+        return view.update(repo, files, q)
       }
 
       const historyRevision = (repo) => JSON.stringify([repo.branch, repo.oid, repo.detached, repo.upstream, repo.ahead, repo.behind])
@@ -2221,6 +2294,16 @@
       const changeCount = (repo) => repo.error ? 0 : repo.staged.length + repo.changes.length + repo.conflicts.length
 
       function repoView(repo, q) {
+        const key = JSON.stringify([q, fileView, busyRepos.has(repo.path), generating.get(repo.path), messages.get(repo.path), rel(repo.path)])
+        const card = repoCards.get(repo.path)
+        const open = currentRepoExpansion().get(repo.path) ?? true
+        if (card?.repo === repo && card.key === key && card.node.open === open) return card.node
+        const node = createRepoView(repo, q)
+        repoCards.set(repo.path, { repo, key, node })
+        return node
+      }
+
+      function createRepoView(repo, q) {
         const busy = busyRepos.has(repo.path)
         const total = changeCount(repo)
         const expansion = currentRepoExpansion()
@@ -2231,8 +2314,9 @@
           if (!details.isConnected || details.open === open) return
           open = details.open
           expansion.set(repo.path, open)
+          if (open && !repo.error) showFiles()
           updateSelection()
-          if (open) refresh(true)
+          if (open) refresh(false, null, repo.path)
           else cancelPreview()
         })
         const name = el('span', { className: 'rname', textContent: rel(repo.path), title: repo.path })
@@ -2261,7 +2345,7 @@
         tools.append(
           commitButton,
           historyButton,
-          ib('refresh', 'Refresh', () => refresh(true, repo.path)),
+          ib('refresh', 'Refresh', () => refresh(false, repo.path, repo.path)),
           moreButton('More Actions…', (b, hover) => openMenu(b, repoMenu(repo), { hover }))
         )
         details.append(el('summary', { className: 'rhead' },
@@ -2318,14 +2402,21 @@
             ib('sparkle', gen ? `Waiting for ${generating.get(repo.path)}… (click to stop waiting)` : 'Generate Commit Message with an Agent', () => generateMessage(repo), null, `gen${gen ? ' spin' : ''}`)),
           el('div', { className: 'commitrow' }, mainBtn, moreBtn))
 
-        const fileQuery = repoMatches(repo, q) ? '' : q
-        body.append(
-          fileGroup(repo, 'Merge Changes', repo.conflicts, 'conflicts', fileQuery) || '',
-          fileGroup(repo, 'Staged Changes', repo.staged, 'staged', fileQuery) || '',
-          fileGroup(repo, 'Changes', repo.changes, 'changes', fileQuery) || ''
-        )
-        if (!total) body.append(el('div', { className: 'note', textContent: 'No changes.' }))
         if (busy) details.querySelectorAll('button, textarea').forEach((b) => { b.disabled = true })
+        let filesShown = false
+        function showFiles() {
+          if (filesShown) return
+          filesShown = true
+          const fileQuery = repoMatches(repo, q) ? '' : q
+          const groups = [
+            fileGroup(repo, 'Merge Changes', repo.conflicts, 'conflicts', fileQuery),
+            fileGroup(repo, 'Staged Changes', repo.staged, 'staged', fileQuery),
+            fileGroup(repo, 'Changes', repo.changes, 'changes', fileQuery)
+          ]
+          body.append(...groups.filter(Boolean))
+          if (!total) body.append(el('div', { className: 'note', textContent: 'No changes.' }))
+        }
+        if (open) showFiles()
         return details
       }
 
@@ -2353,11 +2444,7 @@
           showError(e.message || String(e))
         }
       }
-      function render() {
-        const active = document.activeElement
-        const focusRepo = active?.closest('details.repo')?.dataset.repo
-        const caret = active?.tagName === 'TEXTAREA' ? [active.selectionStart, active.selectionEnd] : null
-        const focusRow = active?.classList.contains('fname') ? active.closest('[data-diff]')?.dataset : null
+      function renderSummary() {
         const ws = data && data.workspace
         const where = $('where')
         if (!data) where.textContent = 'Loading…'
@@ -2369,7 +2456,14 @@
             `${changed ? ` · ${changed} change${changed === 1 ? '' : 's'}` : ''}${cloning ? ' · cloning…' : ''}` +
             `${workingAgents() ? ` · ${workingAgents()} agent${workingAgents() === 1 ? '' : 's'} working` : ''}`)
         }
-        const local = ws && !ws.remote
+      }
+      function render() {
+        const active = document.activeElement
+        const focusRepo = active?.closest('details.repo')?.dataset.repo
+        const caret = active?.tagName === 'TEXTAREA' ? [active.selectionStart, active.selectionEnd] : null
+        const focusRow = active?.classList.contains('fname') ? active.closest('[data-diff]')?.dataset : null
+        renderSummary()
+        const local = data?.workspace && !data.workspace.remote
         const viewButton = ib(fileView === 'list' ? 'tree' : 'list', fileView === 'list' ? 'Switch to Tree View' : 'Switch to List View', toggleFileView, null, 'file-view')
         viewButton.setAttribute('aria-label', 'Tree View')
         viewButton.setAttribute('aria-pressed', String(fileView === 'tree'))
@@ -2390,7 +2484,7 @@
           const repos = (data?.repos || []).filter((r) =>
             (!q || repoMatches(r, q) || (!r.error && [r.conflicts, r.staged, r.changes].some((files) => files.some((f) => fileMatches(f, q))))) &&
             (!onlyChanged || r.error || changeCount(r) || r.ahead || r.behind || r.unpublishedCommits || r.state))
-          list.replaceChildren(...repos.map((repo) => repoView(repo, q)))
+          reconcileChildren(list, repos.map((repo) => repoView(repo, q)))
           if (data?.repos.length && !repos.length) list.append(el('div', { className: 'note', textContent: q ? 'No repositories or files match the filter.' : 'No repository has changes.' }))
         }
         updateSelection()
@@ -2402,7 +2496,7 @@
         }
         renderHistory()
         if (active?.classList.contains('file-view')) viewButton.focus({ preventScroll: true })
-        if (focusRepo) {
+        if (focusRepo && document.activeElement !== active) {
           const box = [...list.querySelectorAll('details.repo')].find((d) => d.dataset.repo === focusRepo)
           let control
           if (caret) control = box?.querySelector('textarea')
@@ -2422,44 +2516,62 @@
 
       let refreshJob = null
       let forcePending = false
+      let repoRefreshPending = new Set()
       let historyRefreshPending = new Set()
       let historyStatusPaths = new Set()
       let ticks = 0
-      function refresh(force, historyPath) {
+      function refresh(force, historyPath, repoPath) {
         forcePending ||= !!force
+        if (repoPath) repoRefreshPending.add(repoPath)
         if (historyPath) historyRefreshPending.add(historyPath)
         if (refreshJob) return refreshJob
         refreshJob = Promise.resolve().then(async () => {
           try {
             do {
               const forced = forcePending
+              const repoPaths = repoRefreshPending
               const historyPaths = historyRefreshPending
               forcePending = false
+              repoRefreshPending = new Set()
               historyRefreshPending = new Set()
               historyStatusPaths = historyPaths
-              try { await readStatus(forced, historyPaths) } finally { historyStatusPaths = new Set() }
-            } while (forcePending || historyRefreshPending.size)
+              try { await readStatus(forced, historyPaths, repoPaths) } finally { historyStatusPaths = new Set() }
+            } while (forcePending || historyRefreshPending.size || repoRefreshPending.size)
           } finally {
             refreshJob = null
           }
         })
         return refreshJob
       }
-      async function readStatus(force, historyPaths) {
+      async function readStatus(force, historyPaths, repoPaths) {
         const version = workspaceVersion
         try {
           const prev = new Map((statusWorkspaceVersion === version ? data?.repos || [] : []).map((r) => [r.path, r]))
           let skip = []
-          if (!force && historyPaths.size) {
-            skip = [...prev.keys()].filter((path) => !historyPaths.has(path))
+          if (!force && (historyPaths.size || repoPaths.size)) {
+            skip = [...prev.keys()].filter((path) => !historyPaths.has(path) && !repoPaths.has(path))
           } else if (!force && ++ticks % 6 !== 0 && !filterQuery()) {
             skip = [...prev.keys()].filter((path) => repoExpansion.get(path) === false && !(historyOpen && path === historyRepoPath))
           }
-          const next = await plugin.request('scm.status', { skip, force: !!force }, { timeoutMs: 60000 })
+          const next = await plugin.request('scm.status', { skip, force: !!force, refreshRepos: [...repoPaths] }, { timeoutMs: 60000 })
           if (version !== workspaceVersion) return
-          if (data && (next.workspace?.id !== data.workspace?.id || next.root !== data.root)) resetHistoryWorkspace()
-          next.repos = next.repos.map((r) => (r.stale ? prev.get(r.path) : r)).filter(Boolean)
+          if (data && (next.workspace?.id !== data.workspace?.id || next.root !== data.root)) {
+            resetHistoryWorkspace()
+            repoCards.clear()
+            fileGroups.clear()
+            prev.clear()
+          }
+          next.repos = next.repos.map(repo => {
+            const old = prev.get(repo.path)
+            if (repo.stale) return old
+            const signature = JSON.stringify(repo)
+            if (old && repoSignatures.get(old) === signature) return old
+            repoSignatures.set(repo, signature)
+            return repo
+          }).filter(Boolean)
           const paths = new Set(next.repos.map((repo) => repo.path))
+          for (const path of repoCards.keys()) if (!paths.has(path)) repoCards.delete(path)
+          for (const [key, view] of fileGroups) if (!paths.has(view.path)) fileGroups.delete(key)
           for (const [path, options] of historyOptions) {
             if (!paths.has(path)) {
               clearTimeout(options.timer)
@@ -2473,12 +2585,12 @@
             const log = logs.get(path)
             if (log && !log.loading) log.invalidated = true
           }
-          const json = JSON.stringify(next)
-          if (!force && json === lastJson && statusWorkspaceVersion === version) {
+          if (!force && statusWorkspaceVersion === version && data && next.root === data.root &&
+              next.truncated === data.truncated && JSON.stringify(next.workspace) === JSON.stringify(data.workspace) &&
+              next.repos.length === data.repos.length && next.repos.every((r, i) => r === data.repos[i])) {
             if (historyOpen && historyPaths.has(historyRepoPath)) renderHistory()
             return
           }
-          lastJson = json
           data = next
           statusWorkspaceVersion = version
           render()
@@ -2536,7 +2648,7 @@
         if (key === 'fileView') readFileView()
         if (key === 'historyPaneSize' && !historySizeWrite) readHistoryPaneSize()
       })
-      plugin.on('scm.refresh', () => refresh(true))
+      plugin.on('scm.refresh', ({ repo }) => refresh(!repo, null, repo))
       plugin.on('scm.navigate', ({ repo, path, staged, direction }) => {
         if (direction !== 1 && direction !== -1) return
         const row = workingRows().find((r) => r.dataset.path === path && r.dataset.staged === String(staged) && r.closest('details.repo').dataset.repo === repo)
@@ -2567,7 +2679,10 @@
         if (identity !== lastContextWorkspace) {
           lastContextWorkspace = identity
           workspaceVersion++
+          repoCards.clear()
+          fileGroups.clear()
           missingMessages.clear()
+          repoRefreshPending.clear()
           historyRefreshPending.clear()
           resetHistoryWorkspace()
           renderHistory()
@@ -2591,7 +2706,7 @@
         } catch {
           agents.clear() // older Orca or no access: just no agent info
         }
-        render()
+        renderSummary()
       }
       window.orca.on('agent.status.changed', (e) => {
         const ws = data && data.workspace
@@ -2599,7 +2714,7 @@
         const key = e.terminalId || e.paneKey
         const was = agents.get(key)
         agents.set(key, e.state)
-        render()
+        renderSummary()
         if (was === 'working' && e.state !== 'working') refresh(false)
       })
       setTimeout(() => { if (!started) { started = true; refresh(true) } }, 1500)

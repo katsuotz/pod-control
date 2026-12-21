@@ -259,7 +259,8 @@ test('status keeps working changes live and refreshes discovery and metadata on 
   assert.ok(forced[0].branches.local.some(branch => branch.name === 'external'))
   const tip = (await run(['commit-tree', 'HEAD^{tree}', '-p', 'HEAD', '-m', 'side branch'])).trim()
   await run(['update-ref', 'refs/heads/external', tip])
-  const moved = (await status({ force: true })).repos[0]
+  const [moved, skipped] = (await status({ refreshRepos: [repo], skip: [nested] })).repos
+  assert.deepEqual(skipped, { path: nested, stale: true })
   assert.equal(moved.oid, initial.oid)
   assert.deepEqual(moved.branches.local, forced[0].branches.local)
   assert.notEqual(moved.branches.revision, forced[0].branches.revision)

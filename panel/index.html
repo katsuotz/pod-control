@@ -130,6 +130,8 @@
       .commitrow button:focus-visible { outline-color: var(--accent-fg); outline-offset: -3px; }
       .commitrow .main { flex: 1; border-radius: var(--radius) 0 0 var(--radius); }
       .commitrow .more { border-radius: 0 var(--radius) var(--radius) 0; border-left: 1px solid color-mix(in srgb, var(--accent-fg) 35%, transparent); padding: 4px 6px; }
+      .commitrow .main:disabled + .more:enabled { background: var(--soft); color: var(--fg); border-color: var(--line); }
+      .commitrow .main:disabled + .more:enabled:focus-visible { outline-color: var(--accent); }
 
       .group { display: flex; align-items: center; gap: 4px; padding-right: 2px; font-size: 12px; font-weight: 600; }
       ul { list-style: none; margin: 0; padding: 0; }
@@ -467,7 +469,12 @@
         return error
       }
 
+      function canCommit(repo) {
+        return !repo.conflicts.length && (repo.staged.length > 0 || repo.changes.length > 0 || repo.state === 'merge')
+      }
+
       async function commit(repo, { amend = false, then = null, mode = 'auto' } = {}) {
+        if (!amend && !canCommit(repo)) return
         const message = (messages.get(repo.path) || '').trim()
         if (!message && !amend) {
           missingMessages.add(repo.path)
@@ -475,8 +482,7 @@
         }
         if (workingAgents() && !(await confirm(`${workingAgents() === 1 ? 'An agent is' : `${workingAgents()} agents are`} still working in this workspace and may change more files. Commit now anyway?`, 'Commit Anyway'))) return
         let all = mode === 'all'
-        if (mode === 'auto' && !amend && !repo.staged.length) {
-          if (!repo.changes.length) return showError('There are no changes to commit.')
+        if (mode === 'auto' && !amend && !repo.staged.length && repo.changes.length) {
           if (!(await confirm('There are no staged changes to commit.\n\nStage all your changes and commit them directly?', 'Stage All & Commit'))) return
           all = true
         }
@@ -520,7 +526,7 @@
         render()
       }
       function updateMessageValidity(repo, box) {
-        if (box.value.trim()) missingMessages.delete(repo.path)
+        if (box.value.trim() || !canCommit(repo)) missingMessages.delete(repo.path)
         box.setAttribute('aria-invalid', String(missingMessages.has(repo.path)))
       }
       function focusMessage(repo) {
@@ -984,6 +990,7 @@
 
       function repoMenu(repo) {
         const noRemote = !repo.remotes.length
+        const commitDisabled = !canCommit(repo)
         const onBranch = !!repo.branch && !repo.detached
         const r = (action, extra) => () => run(repo, action, extra)
         const sure = (text, fn) => async () => { if (await confirm(text)) fn() }
@@ -997,16 +1004,16 @@
           { label: 'Add Co-authors…', run: () => addCoauthor(repo) },
           '-',
           { label: 'Commit', sub: [
-            { label: 'Commit', run: () => commit(repo) },
-            { label: 'Commit Staged', run: () => commit(repo, { mode: 'staged' }) },
-            { label: 'Commit All', run: () => commit(repo, { mode: 'all' }) },
+            { label: 'Commit', run: () => commit(repo), disabled: commitDisabled },
+            { label: 'Commit Staged', run: () => commit(repo, { mode: 'staged' }), disabled: commitDisabled || !repo.staged.length },
+            { label: 'Commit All', run: () => commit(repo, { mode: 'all' }), disabled: commitDisabled },
             { label: 'Abort Rebase', run: r('rebaseAbort'), hidden: repo.state !== 'rebase' },
             '-',
             { label: 'Commit Staged (Amend)', run: () => commit(repo, { amend: true, mode: 'staged' }), disabled: !repo.oid },
             { label: 'Commit All (Amend)', run: () => commit(repo, { amend: true, mode: 'all' }), disabled: !repo.oid },
             '-',
-            { label: 'Commit & Push', run: () => commit(repo, { then: 'push' }), disabled: noRemote },
-            { label: 'Commit & Sync', run: () => commit(repo, { then: 'sync' }), disabled: noRemote }
+            { label: 'Commit & Push', run: () => commit(repo, { then: 'push' }), disabled: commitDisabled || noRemote },
+            { label: 'Commit & Sync', run: () => commit(repo, { then: 'sync' }), disabled: commitDisabled || noRemote }
           ] },
           { label: 'Changes', sub: [
             { label: 'Stage All Changes', run: r('stage'), disabled: !repo.changes.length && !repo.conflicts.length },
@@ -2201,8 +2208,11 @@
         } else if (busy) tools.append(ib('sync', 'Working…', () => {}, null, 'spin'))
         const historyButton = ib('history', 'Show Commit History', () => showHistory(repo.path), null, 'history-toggle')
         historyButton.setAttribute('aria-controls', 'historyBody')
+        const commitDisabled = !canCommit(repo)
+        const commitButton = ib('check', 'Commit', () => commit(repo))
+        commitButton.disabled = commitDisabled
         tools.append(
-          ib('check', 'Commit', () => commit(repo)),
+          commitButton,
           historyButton,
           ib('refresh', 'Refresh', () => refresh(true, repo.path)),
           moreButton('More Actions…', (b, hover) => openMenu(b, repoMenu(repo), { hover }))
@@ -2242,16 +2252,16 @@
         box.addEventListener('input', () => { messages.set(repo.path, box.value); updateMessageValidity(repo, box); grow() })
         if (box.value && details.open) requestAnimationFrame(grow)
         box.addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); commit(repo) } })
-        const mainBtn = el('button', { className: 'main', type: 'button', title: 'Commit' }, icon('check'), repo.state === 'merge' ? 'Commit Merge' : 'Commit')
+        const mainBtn = el('button', { className: 'main', type: 'button', title: 'Commit', disabled: commitDisabled }, icon('check'), repo.state === 'merge' ? 'Commit Merge' : 'Commit')
         mainBtn.addEventListener('click', () => commit(repo))
-        const moreBtn = el('button', { className: 'more', type: 'button', title: 'More commit actions' }, icon('chevron'))
+        const moreBtn = el('button', { className: 'more', type: 'button', title: 'More commit actions', disabled: commitDisabled && !repo.oid }, icon('chevron'))
         moreBtn.addEventListener('click', () => openMenu(moreBtn, [
-          { label: 'Commit', run: () => commit(repo) },
+          { label: 'Commit', run: () => commit(repo), disabled: commitDisabled },
           { label: 'Commit (Amend)', run: () => commit(repo, { amend: true }), disabled: !repo.oid },
-          { label: 'Commit & Push', run: () => commit(repo, { then: 'push' }), disabled: !repo.remotes.length },
-          { label: 'Commit & Sync', run: () => commit(repo, { then: 'sync' }), disabled: !repo.remotes.length },
+          { label: 'Commit & Push', run: () => commit(repo, { then: 'push' }), disabled: commitDisabled || !repo.remotes.length },
+          { label: 'Commit & Sync', run: () => commit(repo, { then: 'sync' }), disabled: commitDisabled || !repo.remotes.length },
           '-',
-          { label: 'Generate Commit Message with an Agent', run: () => generateMessage(repo) }
+          { label: 'Generate Commit Message with an Agent', run: () => generateMessage(repo), disabled: !repo.staged.length && !repo.changes.length }
         ]))
         const gen = generating.has(repo.path)
         body.append(el('div', { className: 'msgbox' }, box, warning,

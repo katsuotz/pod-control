@@ -354,6 +354,7 @@
         check: '<path d="M20 6 9 17l-5-5"/>',
         more: '<circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/>',
         publish: '<path d="M12 13v8"/><path d="M4 14.9A7 7 0 1 1 15.7 8h1.8a4.5 4.5 0 0 1 2.5 8.2"/><path d="m8 17 4-4 4 4"/>',
+        pull: '<path d="M12 13v8"/><path d="M4 14.9A7 7 0 1 1 15.7 8h1.8a4.5 4.5 0 0 1 2.5 8.2"/><path d="m8 17 4 4 4-4"/>',
         plus: '<path d="M5 12h14"/><path d="M12 5v14"/>',
         minus: '<path d="M5 12h14"/>',
         diff: '<rect x="2" y="4" width="20" height="16" rx="2"/><path d="M12 4v16M5 12h4m6 0h4m-2-2v4"/>',
@@ -486,6 +487,19 @@
       async function sync(repo) {
         const syncTarget = await confirmSync(repo)
         if (syncTarget) return run(repo, 'sync', { syncTarget })
+      }
+
+      async function publishBranch(repo) {
+        const remote = await pickRemote(repo, `Publish ${repo.branch} to`)
+        if (remote) return run(repo, 'publish', { remote })
+      }
+
+      function remoteAction(repo) {
+        const { behind } = repo
+        const ahead = repo.upstream ? repo.ahead : repo.unpublishedCommits
+        if (behind && ahead) return { label: `Sync (${behind}↓ ${ahead}↑)`, icon: 'sync', run: () => sync(repo) }
+        if (behind) return { label: `Pull (${behind})`, icon: 'pull', run: () => run(repo, 'pull') }
+        if (ahead) return { label: `Push (${ahead})`, icon: 'publish', run: () => repo.upstream ? run(repo, 'push') : publishBranch(repo) }
       }
 
       async function commit(repo, { amend = false, then = null, mode = 'auto' } = {}) {
@@ -1066,7 +1080,7 @@
             { label: 'Delete Branch…', run: () => deleteBranch(repo) },
             { label: 'Delete Remote Branch…', run: () => pickAndRun(repo, 'deleteRemoteBranch', 'Delete remote branch', 'Select a remote branch to delete', { local: false }, (b) => `Delete ${b} on the remote? This can't be undone.`), disabled: noRemote },
             '-',
-            { label: 'Publish Branch…', run: async () => { const remote = await pickRemote(repo, `Publish ${repo.branch} to`); if (remote) run(repo, 'publish', { remote }) }, disabled: noRemote || !onBranch }
+            { label: 'Publish Branch…', run: () => publishBranch(repo), disabled: noRemote || !onBranch }
           ] },
           { label: 'Remote', sub: [
             { label: 'Add Remote…', run: async () => {
@@ -2221,7 +2235,7 @@
         const tools = el('span', { className: 'tools' })
         const canSync = repo.remotes.length && !repo.detached
         if (canSync && !repo.upstream) {
-          tools.append(ib('publish', `Publish Branch ${repo.branch}`, async () => { const remote = await pickRemote(repo, `Publish ${repo.branch} to`); if (remote) run(repo, 'publish', { remote }) }, null, busy ? 'spin' : ''))
+          tools.append(ib('publish', `Publish Branch ${repo.branch}`, () => publishBranch(repo), null, busy ? 'spin' : ''))
         } else if (canSync) {
           const counts = repo.behind || repo.ahead ? `${repo.behind}↓ ${repo.ahead}↑` : null
           tools.append(ib('sync', `Synchronize Changes${counts ? ` (pull ${repo.behind}, push ${repo.ahead})` : ''}`, () => sync(repo), counts, busy ? 'spin' : ''))
@@ -2272,8 +2286,11 @@
         box.addEventListener('input', () => { messages.set(repo.path, box.value); updateMessageValidity(repo, box); grow() })
         if (box.value && details.open) requestAnimationFrame(grow)
         box.addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); commit(repo) } })
-        const mainBtn = el('button', { className: 'main', type: 'button', title: 'Commit', disabled: commitDisabled }, icon('check'), repo.state === 'merge' ? 'Commit Merge' : 'Commit')
-        mainBtn.addEventListener('click', () => commit(repo))
+        const remote = canSync && !total && !repo.state && remoteAction(repo)
+        const label = remote ? remote.label : repo.state === 'merge' ? 'Commit Merge' : 'Commit'
+        const mainBtn = el('button', { className: 'main', type: 'button', title: label, disabled: !remote && commitDisabled },
+          icon(remote ? remote.icon : 'check'), label)
+        mainBtn.addEventListener('click', remote ? remote.run : () => commit(repo))
         const moreBtn = el('button', { className: 'more', type: 'button', title: 'More commit actions', disabled: commitDisabled && !repo.oid }, icon('chevron'))
         moreBtn.addEventListener('click', () => openMenu(moreBtn, [
           { label: 'Commit', run: () => commit(repo), disabled: commitDisabled },
@@ -2359,7 +2376,7 @@
           const q = filterQuery()
           const repos = (data?.repos || []).filter((r) =>
             (!q || repoMatches(r, q) || (!r.error && [r.conflicts, r.staged, r.changes].some((files) => files.some((f) => fileMatches(f, q))))) &&
-            (!onlyChanged || r.error || changeCount(r) || r.ahead || r.behind || r.state))
+            (!onlyChanged || r.error || changeCount(r) || r.ahead || r.behind || r.unpublishedCommits || r.state))
           list.replaceChildren(...repos.map((repo) => repoView(repo, q)))
           if (data?.repos.length && !repos.length) list.append(el('div', { className: 'note', textContent: q ? 'No repositories or files match the filter.' : 'No repository has changes.' }))
         }

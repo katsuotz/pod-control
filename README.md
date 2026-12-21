@@ -37,6 +37,7 @@ Open the folder containing your repositories and select **Pod Control** in the s
 - **Stage selected lines.** Click the `+` or `−` beside a change. Shift-click another sign to select a range in the same hunk. Select both the removed and added lines to stage a replacement together. Use the button above the hunk to stage or unstage the selection.
 - **Stage a whole hunk.** With no lines selected, use **Stage hunk** or **Unstage hunk**. **Discard** asks for confirmation before removing an unstaged hunk. These actions require a complete text diff for a modified, tracked file.
 - **Resolve conflicts.** Open a text file under **Merge Changes**. For each conflict, accept the current side, the incoming side, or both. Choose **Edit Result** to write your own resolution. Each choice updates the working file. Stage it separately after reviewing the result.
+- **Commit and sync.** Local changes take priority. Once the working tree is clean, the main button shows **Pull** for incoming commits, **Push** for outgoing commits, or **Sync** for both. The counts show incoming (↓) and outgoing (↑) commits. Pull only fast-forwards. Sync asks for confirmation before pulling and pushing. A conflict stops the push.
 
 ![Swipe comparison of two SVG trail maps in the sample workspace](assets/screenshots/image-review.png)
 

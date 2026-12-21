@@ -185,6 +185,35 @@ test('status keeps working changes live and refreshes discovery and metadata on 
   assert.deepEqual((await status()).repos.map(r => r.path), [repo])
 })
 
+test('status counts unpublished commits on a branch with no upstream', async t => {
+  const { repo, handlers, run } = await previewRepo(t)
+  const status = async options => (await handlers['scm.status'](options)).repos[0]
+  const bare = path.join(repo, '.git', 'remote.git')
+  await run(['init', '-q', '--bare', '-b', 'published', bare])
+  await run(['remote', 'add', 'local', bare])
+  assert.equal((await status({ force: true })).unpublishedCommits, 0)
+
+  await run(['commit', '--allow-empty', '-qm', 'initial'])
+  assert.equal((await status()).unpublishedCommits, 1)
+  await run(['commit', '--allow-empty', '-qm', 'published tip'])
+  assert.equal((await status()).unpublishedCommits, 2)
+  await run(['push', '-q', 'local', 'HEAD:refs/heads/published'])
+  await run(['switch', '--no-track', '-qc', 'draft', 'HEAD~'])
+  const known = await status()
+  assert.deepEqual([known.upstream, known.ahead, known.unpublishedCommits], [null, 0, 0])
+
+  await run(['commit', '--allow-empty', '-qm', 'local draft'])
+  const unpublished = await status()
+  assert.deepEqual([unpublished.upstream, unpublished.ahead, unpublished.unpublishedCommits], [null, 0, 1])
+
+  await run(['switch', '--detach', '-q'])
+  assert.equal((await status()).unpublishedCommits, 0)
+  await run(['switch', '-q', 'draft'])
+  await handlers['scm.run']({ repo, action: 'sync', syncTarget: { branch: 'draft', upstream: null } })
+  const published = await status()
+  assert.deepEqual([published.upstream, published.ahead, published.unpublishedCommits], ['local/draft', 0, 0])
+})
+
 test('sync rejects a stale branch or upstream before mutating the repository', async t => {
   const { repo, handlers, run } = await previewRepo(t)
   const action = (name, extra) => handlers['scm.run']({ repo, action: name, ...extra })

@@ -432,18 +432,25 @@ export default function activate(orca, showDiff = showDiffTab) {
     return merge ? 'merge' : null
   }
 
-  async function readMetadata(repo) {
-    const [refs, stash, remotes, paths] = await Promise.all([
+  async function readMetadata(repo, status) {
+    const [refs, stash, remoteList, paths] = await Promise.all([
       git(repo, ['for-each-ref', `--format=%(HEAD)${SEP}%(refname)${SEP}%(upstream:short)${SEP}%(upstream:track)${SEP}%(objectname)`, 'refs/heads', 'refs/remotes'], { maxOutput: MAX_PREVIEW_SIZE }),
       git(repo, ['stash', 'list', `--format=%gd${SEP}%s`]),
       git(repo, ['remote']),
       operationPaths(repo)
     ])
+    const remotes = remoteList.code === 0 ? remoteList.stdout.split('\n').filter(Boolean) : []
+    let unpublishedCommits = 0
+    if (status.branch && status.oid && !status.upstream && remotes.length) {
+      const unpublished = await git(repo, ['--no-lazy-fetch', 'rev-list', '--count', 'HEAD', '--not', '--remotes'])
+      if (unpublished.code === 0) unpublishedCommits = Number(unpublished.stdout.trim())
+    }
     return {
       paths,
       branches: refs.code === 0 ? parseRefs(refs.stdout) : { local: [], remote: [] },
       stashes: stash.code === 0 ? parseStashes(stash.stdout) : [],
-      remotes: remotes.code === 0 ? remotes.stdout.split('\n').filter(Boolean) : []
+      remotes,
+      unpublishedCommits
     }
   }
 
@@ -454,7 +461,7 @@ export default function activate(orca, showDiff = showDiffTab) {
     const key = JSON.stringify([status.branch, status.oid, status.upstream, status.ahead, status.behind])
     let cached = metadata.get(repo)
     if (force || cached?.key !== key || cached.until <= Date.now()) {
-      cached = { key, until: Date.now() + STATUS_METADATA_TTL, result: readMetadata(repo) }
+      cached = { key, until: Date.now() + STATUS_METADATA_TTL, result: readMetadata(repo, status) }
       metadata.set(repo, cached)
     }
     const { paths, ...details } = await cached.result

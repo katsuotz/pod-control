@@ -765,16 +765,17 @@
       bar.append(arrows, all);
     }
 
-    function showContext(expanded) {
+    function showContext(expanded, completedPatch) {
       fullView = expanded;
       const index = hunkIndex;
-      const oldTop = headings[index]?.parentElement.getBoundingClientRect().top ?? 0;
+      const oldTop = headings[index]?.parentElement.getBoundingClientRect().top;
       for (const gap of gaps) {
         gap.top = expanded ? gap.count : 0;
         gap.bottom = 0;
       }
-      renderPatch();
-      if (headings[index]) {
+      if (completedPatch) renderPreview(completedPatch);
+      else renderPatch();
+      if (oldTop !== undefined && headings[index]) {
         const anchor = headings[index].parentElement.getBoundingClientRect().top;
         const origin = viewer.getBoundingClientRect().top + columnHeight();
         viewer.scrollTop += anchor - (oldTop < origin - viewer.clientHeight ? origin : oldTop);
@@ -804,7 +805,8 @@
         try {
           const completed = await completePatch(current, requestState);
           if (preview !== current || !completed) return;
-          renderPreview(completed);
+          showContext(true, completed);
+          return;
         } catch (error) {
           if (preview === current) {
             fields.error.dataset.operation = 'expand';

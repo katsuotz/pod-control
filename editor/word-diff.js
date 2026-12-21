@@ -1,10 +1,12 @@
 (() => {
   const maxEditDistance = 128;
   const maxComparisons = 250_000;
+  const maxSegmentedLength = 4096;
   const segmenter = new Intl.Segmenter();
 
   function sequence(line) {
     if (!/[^\x00-\x7f]|\r\n/.test(line)) return { units: line };
+    if (line.length > maxSegmentedLength) return null;
 
     const units = [];
     const offsets = [];
@@ -94,7 +96,9 @@
     if (beforeLine === afterLine) return result;
 
     const before = sequence(beforeLine);
+    if (!before) return result;
     const after = sequence(afterLine);
+    if (!after) return result;
     let beforeEnd = before.units.length;
     let afterEnd = after.units.length;
     let start = 0;

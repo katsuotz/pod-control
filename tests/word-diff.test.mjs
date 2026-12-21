@@ -41,6 +41,13 @@ test('uses UTF-16 offsets without splitting grapheme clusters', () => {
   assert.deepEqual(ranges('a🇹🇭b', 'a🇯🇵b'), { before: [[1, 5]], after: [[1, 5]] });
 });
 
+test('omits intraline ranges when a Unicode line is too long to segment', () => {
+  const shared = '界'.repeat(100_000);
+  const expected = { before: [], after: [] };
+  assert.deepEqual(ranges(`${shared}甲`, `${shared}乙`), expected);
+  assert.deepEqual(ranges('short line', `${shared}乙`), expected);
+});
+
 test('keeps a long shared interior when a minified line has sparse edits', () => {
   const shared = 'payload=1234567;'.repeat(4_000);
   const lastEdit = shared.length + 1;

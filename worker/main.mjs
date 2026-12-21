@@ -669,12 +669,36 @@ export default function activate(orca, showDiff = showDiffTab) {
     return remotes.includes('origin') ? 'origin' : remotes[0]
   }
 
+  async function checkSyncTarget(repo, target) {
+    if (typeof target?.branch !== 'string' || !target.branch ||
+        (target.upstream !== null && (typeof target.upstream !== 'string' || !target.upstream))) {
+      throw fail('invalid_params', 'Confirm a branch and upstream before syncing.')
+    }
+    const status = await git(repo, ['status', '--porcelain=v2', '--branch', '--no-ahead-behind', '-z', '--untracked-files=no'])
+    if (status.code !== 0) throw fail('action_failed', status.stderr.trim() || 'Could not read the current branch.')
+    const { branch, upstream } = parseStatus(status.stdout)
+    if (target.branch !== branch || target.upstream !== upstream) {
+      throw fail('conflict', 'The branch or upstream changed. Refresh and confirm the sync again.')
+    }
+  }
+
   // Each action gets the panel's params, `run` (logs and throws on failure) and the repo.
   const push = async (p, run, repo, extra = []) =>
     (await hasUpstream(repo)) ? run(['push', ...extra], NET) : run(['push', '-u', await defaultRemote(repo), 'HEAD'], NET)
-  const sync = async (p, run, repo) => {
-    if (await hasUpstream(repo)) await run(['pull'], NET)
-    await push(p, run, repo)
+  const sync = async ({ syncTarget }, run, repo) => {
+    await checkSyncTarget(repo, syncTarget)
+    if (syncTarget.upstream === null) {
+      const remote = await defaultRemote(repo)
+      await checkSyncTarget(repo, syncTarget)
+      return run(['push', '-u', remote, 'HEAD'], NET)
+    }
+    // An explicit --no-rebase overrides the configured fast-forward-only policy.
+    const ff = await git(repo, ['config', '--get', 'pull.ff'])
+    if (ff.code !== 0 && ff.code !== 1) throw fail('action_failed', ff.stderr.trim() || 'Could not read the Git pull configuration.')
+    await checkSyncTarget(repo, syncTarget)
+    await run(['pull', ff.stdout.trim() === 'only' ? '--ff-only' : '--no-rebase'], NET)
+    await checkSyncTarget(repo, syncTarget)
+    return run(['push'], NET)
   }
 
   const ACTIONS = {
@@ -734,19 +758,20 @@ export default function activate(orca, showDiff = showDiffTab) {
     },
 
     // Commit
-    commit: async ({ message: m, all = false, amend = false, then }, run, repo) => {
+    commit: async ({ message: m, all = false, amend = false, then, syncTarget }, run, repo) => {
       const msg = message(m)
       if (!msg && !amend) throw fail('invalid_params', 'Write a commit message first.')
+      if (then === 'sync') await checkSyncTarget(repo, syncTarget)
       if (all) await run(['add', '-A'])
       await run(['commit', ...(amend ? ['--amend'] : []), ...(msg ? ['-m', msg] : ['--no-edit'])], NET)
       if (then === 'push') await push({}, run, repo)
-      else if (then === 'sync') await sync({}, run, repo)
+      else if (then === 'sync') await sync({ syncTarget }, run, repo)
     },
 
     // Pull, push, fetch
-    pull: (p, run) => run(['pull'], NET),
+    pull: (p, run) => run(['pull', '--ff-only'], NET),
     pullRebase: (p, run) => run(['pull', '--rebase'], NET),
-    pullFrom: async ({ ref }, run, repo) => run(['pull', ...(await splitRemoteRef(repo, ref))], NET),
+    pullFrom: async ({ ref }, run, repo) => run(['pull', '--ff-only', ...(await splitRemoteRef(repo, ref))], NET),
     push: (p, run, repo) => push(p, run, repo),
     pushForce: (p, run, repo) => push(p, run, repo, ['--force-with-lease']),
     pushTo: async ({ remote }, run, repo) => {

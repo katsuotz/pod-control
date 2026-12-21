@@ -185,6 +185,104 @@ test('status keeps working changes live and refreshes discovery and metadata on 
   assert.deepEqual((await status()).repos.map(r => r.path), [repo])
 })
 
+test('sync rejects a stale branch or upstream before mutating the repository', async t => {
+  const { repo, handlers, run } = await previewRepo(t)
+  const action = (name, extra) => handlers['scm.run']({ repo, action: name, ...extra })
+  const bare = path.join(repo, '.git', 'remote.git')
+  await run(['symbolic-ref', 'HEAD', 'refs/heads/main'])
+  await run(['commit', '--allow-empty', '-qm', 'base'])
+  const initialHead = await run(['rev-parse', 'HEAD'])
+  await run(['init', '-q', '--bare', '-b', 'main', bare])
+  await run(['remote', 'add', 'origin', bare])
+  await run(['push', '-qu', 'origin', 'main'])
+  const syncTarget = { branch: 'main', upstream: 'origin/main' }
+  const commit = { message: 'pending commit', all: true, then: 'sync', syncTarget }
+
+  await assert.rejects(action('sync'), { code: 'invalid_params' })
+  await run(['switch', '-qc', 'other'])
+  await writeFile(path.join(repo, 'pending.txt'), 'pending\n')
+  await assert.rejects(action('sync', { syncTarget }), { code: 'conflict' })
+  await assert.rejects(action('commit', commit), { code: 'conflict' })
+  await run(['switch', '-q', 'main'])
+  await run(['branch', '--unset-upstream'])
+  await assert.rejects(action('sync', { syncTarget }), { code: 'conflict' })
+  await assert.rejects(action('commit', commit), { code: 'conflict' })
+  assert.equal(await run(['rev-parse', 'HEAD']), initialHead)
+  assert.equal((await run(['status', '--short'])).trim(), '?? pending.txt')
+  assert.equal((await run(['--git-dir', bare, 'show-ref', '--heads'])).trim(), `${initialHead.trim()} refs/heads/main`)
+  assert.deepEqual((await handlers['scm.output']()).entries, [])
+})
+
+test('pull requires a fast-forward and sync merges and pushes only after a successful pull', async t => {
+  const { repo, handlers, run } = await previewRepo(t)
+  const action = (name, extra) => handlers['scm.run']({ repo, action: name, ...extra })
+  const sync = () => action('sync', { syncTarget: { branch: 'main', upstream: 'origin/main' } })
+  const bare = path.join(repo, '.git', 'remote.git')
+  const peer = path.join(repo, '.git', 'peer')
+  const peerRun = async args => {
+    const { code, stdout, stderr } = await git(peer, args)
+    assert.equal(code, 0, stderr)
+    return stdout.trim()
+  }
+  const status = async () => (await handlers['scm.status']()).repos[0]
+  const remoteTip = async () => (await run(['--git-dir', bare, 'rev-parse', 'refs/heads/main'])).trim()
+
+  await run(['symbolic-ref', 'HEAD', 'refs/heads/main'])
+  await writeFile(path.join(repo, 'notes.txt'), 'base\n')
+  await run(['add', 'notes.txt'])
+  await run(['commit', '-qm', 'base'])
+  await run(['init', '-q', '--bare', '-b', 'main', bare])
+  await run(['remote', 'add', 'origin', bare])
+  await run(['push', '-qu', 'origin', 'main'])
+  await run(['clone', '-q', bare, peer])
+  await peerRun(['config', 'user.name', 'Test'])
+  await peerRun(['config', 'user.email', 'test@example.invalid'])
+
+  await peerRun(['commit', '--allow-empty', '-qm', 'first incoming commit'])
+  await peerRun(['push', '-q'])
+  await action('pull')
+  assert.equal((await run(['rev-parse', 'HEAD'])).trim(), await remoteTip())
+
+  await run(['commit', '--allow-empty', '-qm', 'outgoing commit'])
+  const localParent = (await run(['rev-parse', 'HEAD'])).trim()
+  await peerRun(['commit', '--allow-empty', '-qm', 'divergent incoming commit'])
+  await peerRun(['push', '-q'])
+  const remoteParent = await remoteTip()
+  await run(['config', 'pull.rebase', 'true'])
+  await assert.rejects(action('pull'), /fast-forward/i)
+  await assert.rejects(action('pullFrom', { ref: 'origin/main' }), /fast-forward/i)
+  assert.equal((await run(['rev-parse', 'HEAD'])).trim(), localParent)
+  const divergent = await status()
+  assert.deepEqual([divergent.behind, divergent.ahead, divergent.state], [1, 1, null])
+  await run(['config', '--unset', 'pull.rebase'])
+  await run(['config', 'pull.ff', 'only'])
+  await assert.rejects(sync(), /fast-forward/i)
+  assert.equal(await remoteTip(), remoteParent)
+  await run(['config', '--unset', 'pull.ff'])
+
+  await sync()
+  assert.equal((await run(['show', '-s', '--format=%P'])).trim(), `${localParent} ${remoteParent}`)
+  assert.equal((await run(['rev-parse', 'HEAD'])).trim(), await remoteTip())
+  const synced = await status()
+  assert.deepEqual([synced.behind, synced.ahead], [0, 0])
+
+  await peerRun(['pull', '--ff-only', '-q'])
+  await writeFile(path.join(peer, 'notes.txt'), 'remote edit\n')
+  await peerRun(['commit', '-qam', 'conflicting remote edit'])
+  await peerRun(['push', '-q'])
+  const conflictingTip = await remoteTip()
+  await writeFile(path.join(repo, 'notes.txt'), 'local edit\n')
+  await run(['commit', '-qam', 'conflicting local edit'])
+  const output = async () => (await handlers['scm.output']()).entries
+  const beforeConflict = (await output()).length
+  await assert.rejects(sync(), { code: 'action_failed' })
+  assert.equal((await status()).state, 'merge')
+  assert.equal(await remoteTip(), conflictingTip)
+  const conflictOutput = (await output()).slice(beforeConflict)
+  assert.deepEqual(conflictOutput.map(entry => entry.cmd), ['git pull --no-rebase'])
+  assert.match(conflictOutput[0].text, /automatic merge failed/i)
+})
+
 test('repository commit history interleaves dated merge parents across pages anchored to the original head', async t => {
   const { repo, handlers, run } = await previewRepo(t)
   const log = (options) => handlers['scm.log']({ repo, limit: 2, ...options })
@@ -822,7 +920,8 @@ test('finds nested repos and runs actions end to end', async t => {
   await git(other.path, ['config', 'user.email', 't@example.com'])
   await git(other.path, ['config', 'user.name', 'T'])
   await writeFile(path.join(other.path, 'z.txt'), 'z\n')
-  await handlers['scm.run']({ repo: other.path, action: 'commit', message: 'add z', all: true, then: 'push' })
+  const syncTarget = { branch: other.branch, upstream: other.upstream }
+  await handlers['scm.run']({ repo: other.path, action: 'commit', message: 'add z', all: true, then: 'sync', syncTarget })
 
   await run('fetch')
   st = await repoOf('api')
@@ -862,7 +961,7 @@ test('finds nested repos and runs actions end to end', async t => {
   await run('switch', { branch: 'main' })
 
   // Sync pushes the local "main" commit.
-  await run('sync')
+  await run('sync', { syncTarget: { branch: 'main', upstream: 'origin/main' } })
   assert.equal((await repoOf('api')).ahead, 0)
 
   // Stash modes and clear; discard all.

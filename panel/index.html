@@ -473,6 +473,21 @@
         return !repo.conflicts.length && (repo.staged.length > 0 || repo.changes.length > 0 || repo.state === 'merge')
       }
 
+      async function confirmSync(repo, commitFirst = false) {
+        const action = commitFirst ? 'Commit & Sync' : 'Sync'
+        const details = repo.upstream
+          ? `Git will pull from "${repo.upstream}", merge any diverging commits, then push "${repo.branch}". Conflicts stop the push.`
+          : `Git will push "${repo.branch}" and set its upstream.`
+        if (await confirm(`${action} ${rel(repo.path)}?\n\n${details}`, action)) {
+          return { branch: repo.branch, upstream: repo.upstream }
+        }
+      }
+
+      async function sync(repo) {
+        const syncTarget = await confirmSync(repo)
+        if (syncTarget) return run(repo, 'sync', { syncTarget })
+      }
+
       async function commit(repo, { amend = false, then = null, mode = 'auto' } = {}) {
         if (!amend && !canCommit(repo)) return
         const message = (messages.get(repo.path) || '').trim()
@@ -487,7 +502,12 @@
           all = true
         }
         if (mode === 'staged' && !amend && !repo.staged.length) return showError('There are no staged changes to commit.')
-        if (!(await run(repo, 'commit', { message, all, amend, ...(then ? { then } : {}) }))) {
+        const params = { message, all, amend, ...(then ? { then } : {}) }
+        if (then === 'sync') {
+          params.syncTarget = await confirmSync(repo, true)
+          if (!params.syncTarget) return
+        }
+        if (!(await run(repo, 'commit', params))) {
           messages.delete(repo.path)
           missingMessages.delete(repo.path)
           render()
@@ -1013,7 +1033,7 @@
             { label: 'Commit All (Amend)', run: () => commit(repo, { amend: true, mode: 'all' }), disabled: !repo.oid },
             '-',
             { label: 'Commit & Push', run: () => commit(repo, { then: 'push' }), disabled: commitDisabled || noRemote },
-            { label: 'Commit & Sync', run: () => commit(repo, { then: 'sync' }), disabled: commitDisabled || noRemote }
+            { label: 'Commit & Sync', run: () => commit(repo, { then: 'sync' }), disabled: commitDisabled || noRemote || !onBranch }
           ] },
           { label: 'Changes', sub: [
             { label: 'Stage All Changes', run: r('stage'), disabled: !repo.changes.length && !repo.conflicts.length },
@@ -1021,7 +1041,7 @@
             { label: 'Discard All Changes', run: sure(`Discard ALL ${repo.changes.length} unstaged changes, deleting untracked files? This can't be undone.`, r('discardAll')), disabled: !repo.changes.length }
           ] },
           { label: 'Pull, Push', sub: [
-            { label: 'Sync', run: r('sync'), disabled: noRemote },
+            { label: 'Sync', run: () => sync(repo), disabled: noRemote || !onBranch },
             '-',
             { label: 'Pull', run: r('pull'), disabled: noRemote },
             { label: 'Pull (Rebase)', run: r('pullRebase'), disabled: noRemote },
@@ -2204,7 +2224,7 @@
           tools.append(ib('publish', `Publish Branch ${repo.branch}`, async () => { const remote = await pickRemote(repo, `Publish ${repo.branch} to`); if (remote) run(repo, 'publish', { remote }) }, null, busy ? 'spin' : ''))
         } else if (canSync) {
           const counts = repo.behind || repo.ahead ? `${repo.behind}↓ ${repo.ahead}↑` : null
-          tools.append(ib('sync', `Synchronize Changes${counts ? ` (pull ${repo.behind}, push ${repo.ahead})` : ''}`, () => run(repo, 'sync'), counts, busy ? 'spin' : ''))
+          tools.append(ib('sync', `Synchronize Changes${counts ? ` (pull ${repo.behind}, push ${repo.ahead})` : ''}`, () => sync(repo), counts, busy ? 'spin' : ''))
         } else if (busy) tools.append(ib('sync', 'Working…', () => {}, null, 'spin'))
         const historyButton = ib('history', 'Show Commit History', () => showHistory(repo.path), null, 'history-toggle')
         historyButton.setAttribute('aria-controls', 'historyBody')
@@ -2259,7 +2279,7 @@
           { label: 'Commit', run: () => commit(repo), disabled: commitDisabled },
           { label: 'Commit (Amend)', run: () => commit(repo, { amend: true }), disabled: !repo.oid },
           { label: 'Commit & Push', run: () => commit(repo, { then: 'push' }), disabled: commitDisabled || !repo.remotes.length },
-          { label: 'Commit & Sync', run: () => commit(repo, { then: 'sync' }), disabled: commitDisabled || !repo.remotes.length },
+          { label: 'Commit & Sync', run: () => commit(repo, { then: 'sync' }), disabled: commitDisabled || !canSync },
           '-',
           { label: 'Generate Commit Message with an Agent', run: () => generateMessage(repo), disabled: !repo.staged.length && !repo.changes.length }
         ]))

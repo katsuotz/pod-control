@@ -5,11 +5,11 @@
   "name": "Pod Control",
   "icon": "assets/orca-mascot.png",
   "version": "0.5.0",
-  "description": "Git for Orca. Review code and image diffs across repositories, stage individual lines, resolve merge conflicts, and search commit history.",
+  "description": "Multi-repo Git source control in a VS Code-style sidebar. Review code and image diffs, stage individual lines, resolve merge conflicts, and search commit history.",
   "repository": "https://github.com/katsuotz/pod-control",
   "cover": {
-    "path": "assets/screenshots/code-review.png",
-    "alt": "Pod Control showing a split TypeScript diff beside three repositories and a commit graph."
+    "path": "assets/cover.webp",
+    "alt": "Pod Control, Git for Orca. A smiling orca wears a black cap with a branching symbol against an orange background."
   },
   "screenshots": [
     {

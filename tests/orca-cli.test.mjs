@@ -16,7 +16,7 @@ test('Orca launcher follows the desktop installation on each platform', () => {
 })
 
 test('open a diff with the identity of the active local or GitHub installation', async () => {
-  for (const key of ['local.workspace-changes', 'katsuotz.workspace-changes']) {
+  for (const key of ['local.pod-control', 'katsuotz.pod-control']) {
     const url = pathToFileURL(path.resolve('Orca Data', 'plugins', key, 'a'.repeat(64), 'worker', 'orca-cli.mjs'))
     const file = path.resolve('my changes', 'a & b.orcadiff')
     const result = await showDiffTab(file, url, async (_, args) => {

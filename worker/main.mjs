@@ -482,11 +482,10 @@ export function registerScm(orca, showDiff, busy, session) {
   }
 
   function clear() {
+    // Revoke action targets immediately. Discovery and metadata have their own path checks and expiry.
     statusRequest++
     knownRepos.clear()
     root = workspaceId = null
-    metadata.clear()
-    discovery = undefined
   }
 
   // Collapsed repositories come back as { path, stale: true } between full checks.

@@ -421,6 +421,8 @@
       let restoringRepoFocus = false
       let workspaceVersion = 0
       let statusWorkspaceVersion = 0
+      const recentPanels = new Map()
+      let rechecking = false
       // ⌘/Ctrl+click and Shift+click select several files in one group; row actions then apply to all.
       let selection = { group: '', paths: new Set(), anchor: null }
       let selectedRows = new Set()
@@ -1581,7 +1583,7 @@
         }
       }
       function historyPagingPaused(path) {
-        return historyOptions.get(path)?.timer != null || historyRefreshPending.has(path) || historyStatusPaths.has(path)
+        return rechecking || historyOptions.get(path)?.timer != null || historyRefreshPending.has(path) || historyStatusPaths.has(path)
       }
       async function loadHistoryPage(repo, entry) {
         if (entry.loading || entry.loadingPage || entry.invalidated || historyPagingPaused(repo.path)) return
@@ -1956,7 +1958,8 @@
           if (body.clientHeight && body.scrollHeight - body.scrollTop - body.clientHeight <= 120) loadHistoryPage(repo, entry)
         })
       }
-      const selectedHistoryRepo = () => statusWorkspaceVersion === workspaceVersion && data?.repos.find((repo) => repo.path === historyRepoPath)
+      const selectedHistoryRepo = () => statusWorkspaceVersion === workspaceVersion && (!rechecking || logs.has(historyRepoPath)) &&
+        data?.repos.find((repo) => repo.path === historyRepoPath)
       $('historyBody').addEventListener('scroll', scheduleHistoryPaging)
       window.addEventListener('resize', scheduleHistoryPaging)
       const historyResize = $('historyResize')
@@ -2275,6 +2278,31 @@
         historyViews.set(view.path, view)
         if (historyViews.size > 2) historyViews.delete(historyViews.keys().next().value)
       }
+      function switchPanel(id) {
+        const saved = recentPanels.get(id)
+        recentPanels.delete(id)
+        if (data?.root && data.workspace.id !== id) {
+          const entry = logs.get(historyRepoPath)
+          const snapshot = { data, historyRepoPath }
+          // Retain one page of normal history, never pending requests, filtered results or DOM trees.
+          if (entry?.history && !entry.loading && !entry.invalidated && entry.query.scope === 'current' && !entry.query.search) {
+            const { pages, firstCursor } = entry.history
+            snapshot.log = { revision: entry.revision, key: entry.key, query: entry.query,
+              history: { pages: [pages[0]], firstCursor, nextCursor: firstCursor } }
+          }
+          recentPanels.set(data.workspace.id, snapshot)
+          if (recentPanels.size > 2) recentPanels.delete(recentPanels.keys().next().value)
+        }
+        resetHistoryWorkspace()
+        data = saved?.data ?? null
+        rechecking = !!saved
+        if (saved) {
+          statusWorkspaceVersion = workspaceVersion
+          historyRepoPath = saved.historyRepoPath
+          if (saved.log) logs.set(historyRepoPath, saved.log)
+        }
+      }
+
       function resetHistoryWorkspace() {
         historyRepoPath = null
         shownHistory = null
@@ -2465,15 +2493,19 @@
         const focusRow = active?.classList.contains('fname') ? active.closest('[data-diff]')?.dataset : null
         renderSummary()
         const available = !!data?.root
+        $('changesPane').setAttribute('aria-busy', String(rechecking))
+        $('repos').inert = $('historyPane').inert = rechecking
+        const cloneButton = available && ib('clone', 'Clone Repository…', clone, null, cloning ? 'spin' : '')
+        if (cloneButton) cloneButton.disabled = rechecking
         const viewButton = ib(fileView === 'list' ? 'tree' : 'list', fileView === 'list' ? 'Switch to Tree View' : 'Switch to List View', toggleFileView, null, 'file-view')
         viewButton.setAttribute('aria-label', 'Tree View')
         viewButton.setAttribute('aria-pressed', String(fileView === 'tree'))
         $('topTools').replaceChildren(
-          available ? ib('clone', 'Clone Repository…', clone, null, cloning ? 'spin' : '') : '',
+          cloneButton || '',
           viewButton,
           ib('filter', onlyChanged ? 'Show All Repositories' : 'Show Only Repositories With Changes', () => { onlyChanged = !onlyChanged; render() }, null, onlyChanged ? 'on' : ''),
           ib('collapse', 'Collapse All Repositories', () => { const expansion = currentRepoExpansion(); for (const r of data?.repos || []) expansion.set(r.path, false); render() }),
-          ib('refresh', 'Refresh', () => { $('error').hidden = true; refresh(true, historyRepoPath) })
+          ib('refresh', rechecking ? 'Refreshing…' : 'Refresh', () => { $('error').hidden = true; refresh(true, historyRepoPath) }, null, rechecking ? 'spin' : '')
         )
 
         const list = $('repos')
@@ -2556,9 +2588,9 @@
         try {
           const prev = new Map((statusWorkspaceVersion === version ? data?.repos || [] : []).map((r) => [r.path, r]))
           let skip = []
-          if (!force && (historyPaths.size || repoPaths.size)) {
+          if (!force && !rechecking && (historyPaths.size || repoPaths.size)) {
             skip = [...prev.keys()].filter((path) => !historyPaths.has(path) && !repoPaths.has(path))
-          } else if (!force && ++ticks % 6 !== 0 && !filterQuery()) {
+          } else if (!force && !rechecking && ++ticks % 6 !== 0 && !filterQuery()) {
             skip = [...prev.keys()].filter((path) => repoExpansion.get(path) === false && !(historyOpen && path === historyRepoPath))
           }
           const next = await plugin.request('scm.status', { skip, force: !!force, refreshRepos: [...repoPaths] }, { timeoutMs: 60000 })
@@ -2593,17 +2625,25 @@
             const log = logs.get(path)
             if (log && !log.loading) log.invalidated = true
           }
-          if (!force && statusWorkspaceVersion === version && data && next.root === data.root &&
+          if (!rechecking && !force && statusWorkspaceVersion === version && data && next.root === data.root &&
               next.truncated === data.truncated && next.problem === data.problem && JSON.stringify(next.workspace) === JSON.stringify(data.workspace) &&
               next.repos.length === data.repos.length && next.repos.every((r, i) => r === data.repos[i])) {
             if (historyOpen && historyPaths.has(historyRepoPath)) renderHistory()
             return
           }
           data = next
+          rechecking = false
           statusWorkspaceVersion = version
           render()
         } catch (e) {
-          if (version === workspaceVersion) showError(`The worker didn't answer: ${e.message || e}`)
+          if (version !== workspaceVersion) return
+          if (rechecking) {
+            rechecking = false
+            data = null
+            resetHistoryWorkspace()
+            render()
+          }
+          showError(`The worker didn't answer: ${e.message || e}`)
         }
       }
 
@@ -2626,7 +2666,7 @@
       }
       document.addEventListener('pointerdown', cancelPreview, true)
       document.addEventListener('keydown', (e) => {
-        if (e.defaultPrevented || menuEl || document.querySelector('.qp')) return
+        if (e.defaultPrevented || rechecking || menuEl || document.querySelector('.qp')) return
         if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && (e.key === 'ArrowDown' || e.key === 'ArrowUp') && !e.target.closest?.('input, textarea')) {
           const rows = workingRows()
           if (!rows.length) return
@@ -2678,12 +2718,28 @@
 
       let lastWs
       let lastContextWorkspace
+      let contextRequest = 0
       let started = false
-      window.orca.on('workspace.changed', ({ context }) => {
-        const key = context ? `${context.workspaceId || ''}|${context.displayName}|${context.branch}` : ''
+      window.orca.on('workspace.changed', async ({ context }) => {
+        const request = ++contextRequest
+        let identity = context?.workspaceId ?? null
+        // Orca omits path-based IDs from HTML events. Two computers can share both name and branch.
+        if (context && !identity) {
+          try {
+            identity = await plugin.request('scm.workspaceId')
+          } catch (error) {
+            if (request === contextRequest) showError(error.message || String(error))
+            return
+          }
+          if (request !== contextRequest) return
+        }
+        const key = context ? `${identity}|${context.displayName}|${context.branch}` : ''
         if (key === lastWs) return
         lastWs = key
-        const identity = context ? context.workspaceId || context.displayName : null
+        cancelPreview()
+        selection = { group: '', paths: new Set(), anchor: null }
+        filteredRepoExpansion.clear()
+        filteredCollapsedFolders.clear()
         if (identity !== lastContextWorkspace) {
           lastContextWorkspace = identity
           workspaceVersion++
@@ -2695,17 +2751,14 @@
           agents.clear()
           repoRefreshPending.clear()
           historyRefreshPending.clear()
-          resetHistoryWorkspace()
-          data = null
+          closeMenu()
+          $('error').hidden = true
+          switchPanel(identity)
           render()
         }
-        cancelPreview()
-        selection = { group: '', paths: new Set(), anchor: null }
-        filteredRepoExpansion.clear()
-        filteredCollapsedFolders.clear()
         started = true
         loadAgents()
-        refresh(true)
+        refresh(!rechecking)
       })
 
       // Agents in the focused workspace (agent:read): count the working ones, re-check Git as soon as

@@ -97,6 +97,26 @@ test('returning to a paired workspace keeps its open diff and refreshes changes 
   assert.equal(calls.filter(([name]) => name === 'host').length, 1)
 })
 
+test('returning to a local namesake refreshes Git state and rejects a removed repository', async t => {
+  const { client, local, remote, repo, file } = await fixture(t)
+  const h = client.handlers
+  client.id = local.id
+  assert.equal((await h['scm.status']()).repos[0].changes[0].path, file)
+  client.id = remote.id
+  await h['scm.status']()
+  assert.equal((await git(repo, ['add', '--', file])).code, 0)
+  client.id = local.id
+  const [fresh] = (await h['scm.status']()).repos
+  assert.equal(fresh.staged[0].path, file)
+  assert.deepEqual(fresh.changes, [])
+  client.id = remote.id
+  await h['scm.status']()
+  await rm(path.join(repo, '.git'), { recursive: true, maxRetries: 3 })
+  client.id = local.id
+  assert.deepEqual((await h['scm.status']()).repos, [])
+  await assert.rejects(h['scm.run']({ repo, action: 'stage', paths: [file] }), /Unknown repository/)
+})
+
 test('remote polling reuses only unchanged branch lists and still reports live working changes', async t => {
   const { client, repo, file, server, remote } = await fixture(t)
   const h = client.handlers

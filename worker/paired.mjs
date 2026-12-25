@@ -187,11 +187,13 @@ export function connectWorkspaces(orca, create, run = execute) {
   let current, generation = 0, lastPanelPoll = 0
   const recent = new Map()
   const readContext = () => orca.host.call('workspace.readContext', {})
+  const focusedId = async () => (await readContext())?.workspaceId ?? null
+  orca.panels.handle('scm.workspaceId', focusedId)
 
   async function forward(route, name, params) {
     const { environment, workspaceId, prefix, session } = route
     if (params?.repo != null) params = { ...params, repo: unprefix(route, params.repo) }
-    if ((await readContext())?.workspaceId !== route.id || route !== current) throw changed()
+    if (await focusedId() !== route.id || route !== current) throw changed()
     const { result, error, events } = await request(run, environment, { workspaceId, session, name, input: params })
     if (current !== route) throw changed()
     for (const { event, payload } of events ?? []) {
@@ -215,7 +217,7 @@ export function connectWorkspaces(orca, create, run = execute) {
 
   const writes = new Set(['scm.run', 'scm.clone', 'scm.hunk', 'scm.resolveConflict', 'scm.generateMessage', 'scm.readMessage'])
   async function localWrite(id, handle, params) {
-    if (!id || (await readContext())?.workspaceId !== id || current?.id !== id || current.environment) throw changed()
+    if (!id || await focusedId() !== id || current?.id !== id || current.environment) throw changed()
     return handle(params)
   }
 

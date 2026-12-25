@@ -32,7 +32,14 @@ function browserCommand(platform, windowsRoot, url) {
   if (platform === 'linux') return ['xdg-open', [url]]
 }
 
-export function registerCommitTools({ orca, git, fail, checkRepo, checkCommit, readSettings, getWorkspaceId }, run = execute,
+export async function openCommitUrl(url, launch = openBrowser, platform = process.platform, windowsRoot = process.env.SystemRoot) {
+  if (typeof url !== 'string' || !/^https:\/\/[^\s\\]+\/[a-f0-9]{40,64}$/i.test(url)) throw new Error('Invalid commit URL.')
+  const command = browserCommand(platform, windowsRoot, url)
+  if (!command) throw new Error('Opening the browser is unavailable on this system.')
+  await launch(...command).catch(() => { throw new Error('Could not open the commit in the default browser.') })
+}
+
+export function registerCommitTools({ orca, git, fail, checkRepo, checkCommit, readSettings, getWorkspaceId, session }, run = execute,
   { launch = openBrowser, platform = process.platform, windowsRoot = process.env.SystemRoot } = {}) {
   async function cli(args) {
     const { stdout } = await run(orcaCli(), [...args, '--json'], { windowsHide: true, timeout: 25000, maxBuffer: 4 * 1024 * 1024 })
@@ -58,7 +65,7 @@ export function registerCommitTools({ orca, git, fail, checkRepo, checkCommit, r
     const full = await checkCommit(repo, hash)
     const { commitAgent = 'claude' } = await readSettings()
     await checkWorkspace(workspaceId)
-    const selector = workspaceId.startsWith('folder:') ? workspaceId : `id:${workspaceId}`
+    const selector = /^(folder|identity):/.test(workspaceId) ? workspaceId : `id:${workspaceId}`
     return { workspaceId, selector, agent: commitAgent, hash: full, reference: `Git commit ${full} in repository ${repo}` }
   }
 
@@ -74,10 +81,8 @@ export function registerCommitTools({ orca, git, fail, checkRepo, checkCommit, r
     const [{ code, stdout }, { commitHosts }] = await Promise.all([git(repo, ['remote', '-v']), readSettings()])
     const url = code === 0 && remoteCommitUrl(stdout, full, commitHosts)
     if (!url) throw fail('unavailable', 'No supported fetch remote found. For self-hosted Git, configure Commit hosts in Pod Control settings.')
-    const command = browserCommand(platform, windowsRoot, url)
-    if (!command) throw fail('unavailable', 'Opening the browser is unavailable on this system.')
-    await launch(...command).catch(() => {
-      throw fail('action_failed', 'Could not open the commit in the default browser.')
+    if (!session) await openCommitUrl(url, launch, platform, windowsRoot).catch(error => {
+      throw fail('action_failed', error.message)
     })
     return { url }
   })

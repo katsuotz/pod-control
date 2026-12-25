@@ -1,0 +1,18 @@
+{
+  "manifestVersion": 2,
+  "execution": "trusted-worker",
+  "id": "pod-control-host",
+  "name": "Pod Control Host",
+  "version": "0.5.2",
+  "description": "Run Pod Control Git actions for paired Orca desktops in workspaces registered on this computer.",
+  "repository": "https://github.com/katsuotz/pod-control",
+  "license": "MIT",
+  "engines": { "orca": ">=1.4.321" },
+  "pluginApi": 1,
+  "main": "host.mjs",
+  "contributes": {},
+  "capabilities": [
+    { "kind": "workspace:read" },
+    { "kind": "agent:launch" }
+  ]
+}

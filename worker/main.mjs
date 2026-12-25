@@ -5,6 +5,7 @@
 // repository-relative paths and names that are checked against git itself.
 import { spawn } from 'node:child_process'
 import { showDiffTab } from './orca-cli.mjs'
+import { connectWorkspaces } from './paired.mjs'
 import { access, appendFile, constants, lstat, mkdir, open, readFile, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { createHash, randomUUID } from 'node:crypto'
 import path from 'node:path'
@@ -380,9 +381,13 @@ function patchPage(text, offset) {
   return text.slice(offset, isLowSurrogate(text, end) ? end - 1 : end)
 }
 
-export default function activate(orca, showDiff = showDiffTab) {
+export default function activate(orca, showDiff = showDiffTab, runCli) {
+  return connectWorkspaces(orca, api => registerScm(api, showDiff, new Set()), runCli)
+}
+
+export function registerScm(orca, showDiff, busy, session) {
   let knownRepos = new Set()
-  let root = null // the focused local folder, for Clone
+  let root = null
   let workspaceId = null // ...and its Orca id, for editor.open
   let discovery
   let statusRequest = 0
@@ -391,7 +396,6 @@ export default function activate(orca, showDiff = showDiffTab) {
   const previews = new Map()
   const previewCache = new Map()
   let previewCacheBytes = 0
-  const busy = new Set()
   const output = [] // every command we ran, for "Show Git Output"
 
   function record(cwd, args, r) {
@@ -406,17 +410,6 @@ export default function activate(orca, showDiff = showDiffTab) {
     } catch {
       return {}
     }
-  }
-
-  async function focusedWorkspace() {
-    const ctx = await orca.host.call('workspace.readContext', {})
-    if (!ctx) return null
-    const { workspaces } = await orca.host.call('workspace.list', {})
-    const row =
-      workspaces.find((w) => ctx.workspaceId && w.id === ctx.workspaceId) ??
-      workspaces.find((w) => w.name === ctx.displayName && w.branch === ctx.branch)
-    if (!row) return { name: ctx.displayName, path: null, remote: false }
-    return { id: row.id, name: row.name, kind: row.kind, path: row.path, remote: row.hostId != null && row.hostId !== 'local' }
   }
 
   async function operationPaths(repo) {
@@ -488,21 +481,18 @@ export default function activate(orca, showDiff = showDiffTab) {
     orca.panels.post('scm.refresh', repo ? { repo } : {})
   }
 
-  // `skip`: repositories the panel already has and doesn't need fresh (collapsed ones between full
-  // checks); they come back as { path, stale: true } so big folders don't run git everywhere each poll.
-  orca.panels.handle('scm.status', async ({ skip, force = false, refreshRepos = [] } = {}) => {
+  function clear() {
+    statusRequest++
+    knownRepos.clear()
+    root = workspaceId = null
+    metadata.clear()
+    discovery = undefined
+  }
+
+  // Collapsed repositories come back as { path, stale: true } between full checks.
+  async function status(workspace, { skip, force = false, refreshRepos = [] }, settings) {
     const request = ++statusRequest
-    const workspace = await focusedWorkspace().catch(() => null)
-    if (!workspace?.path || workspace.remote) {
-      if (request === statusRequest) {
-        knownRepos = new Set()
-        root = workspaceId = null
-        metadata.clear()
-        discovery = undefined
-      }
-      return { workspace, repos: [] }
-    }
-    const { scanDepth = 3, autoFetchMinutes = 0 } = await readSettings()
+    const { scanDepth = 3, autoFetchMinutes = 0 } = settings ?? await readSettings()
     const depth = Math.max(0, Math.min(8, Number(scanDepth) || 0))
     const dir = await realpath(workspace.path).catch(() => workspace.path)
     const found = await discoverRepos(dir, depth, force === true)
@@ -515,29 +505,32 @@ export default function activate(orca, showDiff = showDiffTab) {
       knownRepos = new Set(found)
       for (const repo of metadata.keys()) if (!knownRepos.has(repo)) metadata.delete(repo)
       autoFetch(repos, Number(autoFetchMinutes) || 0)
-      lastPanelPoll = Date.now()
-      updateStatusBar(workspace, found, repos)
     }
     return { workspace, root: dir, repos, truncated: found.length >= MAX_REPOS }
-  })
+  }
 
   // ---------- status bar ----------
   // Branch and change count of the focused folder's repositories. Panel polls keep it fresh; while
   // the panel is closed the worker re-checks every minute with a plain `git status`.
   const summaries = new Map() // repo -> { branch, changes, conflicts, ahead, behind }
-  let lastPanelPoll = 0
+  let summaryRoot
   let barKey = ''
 
-  function updateStatusBar(workspace, found, repos) {
+  function repoSummary(r) {
+    return {
+      branch: r.detached ? `${r.oid ?? 'HEAD'} (detached)` : r.branch ?? 'HEAD',
+      changes: r.staged.length + r.changes.length + r.conflicts.length,
+      conflicts: r.conflicts.length,
+      ahead: r.ahead,
+      behind: r.behind
+    }
+  }
+
+  function updateStatusBar({ workspace, root: dir, repos }) {
+    summaryRoot = dir
+    const found = repos.map(r => r.path)
     for (const r of repos) {
-      if (r.stale) continue
-      summaries.set(r.path, r.error ? null : {
-        branch: r.detached ? `${r.oid ?? 'HEAD'} (detached)` : r.branch ?? 'HEAD',
-        changes: r.staged.length + r.changes.length + r.conflicts.length,
-        conflicts: r.conflicts.length,
-        ahead: r.ahead,
-        behind: r.behind
-      })
+      if (!r.stale) summaries.set(r.path, r.error ? null : r.summary ?? repoSummary(r))
     }
     for (const p of summaries.keys()) if (!found.includes(p)) summaries.delete(p)
     const list = found.map((p) => summaries.get(p)).filter(Boolean)
@@ -562,29 +555,24 @@ export default function activate(orca, showDiff = showDiffTab) {
     orca.host.call('statusBar.update', item).catch(() => {})
   }
 
-  async function pollStatusBar() {
-    if (Date.now() - lastPanelPoll < 50_000) return
-    const workspace = await focusedWorkspace().catch(() => null)
-    if (!workspace?.path || workspace.remote) return updateStatusBar(workspace, [], [])
-    const { scanDepth = 3 } = await readSettings()
+  async function pollStatusBar(workspace, settings) {
+    const { scanDepth = 3 } = settings ?? await readSettings()
     const dir = await realpath(workspace.path).catch(() => workspace.path)
     const found = await discoverRepos(dir, Math.max(0, Math.min(8, Number(scanDepth) || 0)))
     const repos = await Promise.all(found.map(async (r) => {
       const { code, stdout } = await git(r, ['status', '--porcelain=v2', '--branch', '-z', '--untracked-files=all'])
-      return code === 0 ? { path: r, ...parseStatus(stdout) } : { path: r, error: true }
+      return code === 0 ? { path: r, summary: repoSummary(parseStatus(stdout)) } : { path: r, error: true }
     }))
-    updateStatusBar(workspace, found, repos)
+    return { workspace, root: dir, repos }
   }
-  const barTimer = setInterval(() => pollStatusBar().catch((e) => orca.log(`status bar: ${e.message}`)), 60_000)
-  barTimer.unref?.()
-  setTimeout(() => pollStatusBar().catch(() => {}), 2_000).unref?.()
 
   // Clicking the status bar item: one line per repository.
   orca.commands?.register('scm.summary', async () => {
     const rows = [...summaries].filter(([, s]) => s)
     if (!rows.length) return 'No Git repositories in the focused folder.'
     return rows.map(([p, s]) => {
-      const name = root && p.startsWith(root + path.sep) ? p.slice(root.length + 1) : path.basename(p)
+      const paths = summaryRoot?.includes('\\') ? path.win32 : path.posix
+      const name = summaryRoot && p.startsWith(summaryRoot + paths.sep) ? p.slice(summaryRoot.length + 1) : paths.basename(p)
       const bits = [s.changes ? `${s.changes} changed` : 'clean', s.conflicts ? `${s.conflicts} conflicts` : '', s.behind || s.ahead ? `${s.behind}↓ ${s.ahead}↑` : ''].filter(Boolean)
       return `${name}  ${s.branch}  ${bits.join(', ')}`
     }).join('\n')
@@ -902,7 +890,7 @@ export default function activate(orca, showDiff = showDiffTab) {
         .catch(error => { if (error.code !== 'EEXIST') throw error })
     }
     // Orca uses the document basename as the tab title and its full path as the tab identity.
-    const id = hash(JSON.stringify(identity))
+    const id = hash(JSON.stringify(session ? [session, ...identity] : identity))
     const tabFolder = path.join(folder, id.slice(0, 16))
     await ensurePreviewFolder(tabFolder)
     let name = ''
@@ -990,11 +978,13 @@ export default function activate(orca, showDiff = showDiffTab) {
       })
     preparedDiff = preparation
     // A saved document survives closing the tab. Ask the editor while Git reads the patch.
-    const id = hash(JSON.stringify([dir]))
-    if (previews.get(id)?.workspaceId === current) {
-      const token = randomUUID()
-      preparation.probe = { id, token }
-      orca.panels.post('scm.previewProbe', { id, token })
+    if (!session) {
+      const id = hash(JSON.stringify([dir]))
+      if (previews.get(id)?.workspaceId === current) {
+        const token = randomUUID()
+        preparation.probe = { id, token }
+        orca.panels.post('scm.previewProbe', { id, token })
+      }
     }
     const ok = !!await preparation.result
     return ok && preparation.probe?.active ? { ok, shared: true } : { ok }
@@ -1081,7 +1071,7 @@ export default function activate(orca, showDiff = showDiffTab) {
       selection.initial = undefined
     }
     orca.panels.post('scm.changed', { id })
-    return showDiff(target)
+    return session ? { openPath: path.relative(dir, target).split(path.sep).join('/') } : showDiff(target)
   }
 
   function selectedPreview(id) {
@@ -1534,7 +1524,8 @@ export default function activate(orca, showDiff = showDiffTab) {
     if (!workspaceId) throw fail('unavailable', 'Orca cannot tell which workspace this folder is.')
     const rel = path.relative(root, path.join(repo, file))
     if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) throw fail('invalid_params', 'Bad file path.')
-    return orca.host.call('editor.open', { workspaceId, path: rel.split(path.sep).join('/') })
+    const openPath = rel.split(path.sep).join('/')
+    return session ? { openPath } : orca.host.call('editor.open', { workspaceId, path: openPath })
   })
 
   // ---------- commit message from an agent ----------
@@ -1774,7 +1765,7 @@ export default function activate(orca, showDiff = showDiffTab) {
     }
   })
 
-  registerCommitTools({ orca, git, fail, checkRepo, checkCommit, readSettings, getWorkspaceId: () => workspaceId })
+  registerCommitTools({ orca, git, fail, checkRepo, checkCommit, readSettings, getWorkspaceId: () => workspaceId, session })
 
-  return { dispose: () => clearInterval(barTimer) }
+  return { status, clear, updateStatusBar, pollStatusBar, readSettings }
 }

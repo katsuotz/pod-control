@@ -9,7 +9,7 @@ Open one parent folder in Orca and review its Git repositories together. Work di
 
 ## Install
 
-Use Orca Desktop 1.4.274 or newer with its CLI enabled and Git 2.47 or newer on your PATH. Pod Control works with local Git repositories on Windows, macOS, and Linux. On Linux, **Open Commit in Browser** uses `xdg-open`.
+Use Orca Desktop 1.4.274 or newer with its CLI enabled and Git 2.47 or newer on your PATH. Pod Control works with local repositories and paired Orca servers on Windows, macOS, and Linux. On Linux, **Open Commit in Browser** uses `xdg-open`.
 
 **Windows and macOS**
 
@@ -28,6 +28,12 @@ To install from a mirror, replace `katsuotz/pod-control` with its HTTPS or SSH G
 Review the permissions and run the approval command Orca prints if you trust the plugin. Pod Control runs a Node.js worker with your account’s file and Git access. It can open files and workspaces, read agent status, and save settings. Commit message generation and commit chat actions can send Git context to the agent you select.
 
 Open the folder containing your repositories and select **Pod Control** in the sidebar. Click a file in **Changes** or **Staged Changes** to preview its diff. Each click reuses the workspace’s **Changes** tab. Double-click a file to keep its diff in a separate tab.
+
+### Paired Orca servers
+
+Install Pod Control on the computer where you open the sidebar. On the paired computer that holds the repositories, use Orca 1.4.321 or newer with the same Pod Control source. From the project root, run `orca plugin dev load ./worker` (`orca-ide` on Linux). Review the access Orca lists for **Pod Control Host** and follow its approval prompt. Use a trusted folder: Orca reloads changes to approved development code automatically. The host worker runs alongside the desktop plugin without adding another sidebar.
+
+Open the paired workspace and click **Refresh**. The sidebar shows the host alongside the workspace name. Git, credentials, hooks and preview files stay on the host. The sidebar sends actions through Orca's paired CLI and opens the results on the viewing computer. The CLI passes request data, including commit messages, as process arguments. Use only trusted computers.
 
 ## Review changes
 

@@ -989,16 +989,17 @@
         focusMessage(repo)
       }
       async function clone() {
-        if (!data || !data.root) return showError('Open a folder on this computer first.')
+        if (!data?.root) return showError('Open a workspace first.')
+        const { root, workspace } = data
         const url = await ask('Clone from URL', { placeholder: 'https://git.example.com/team/project.git', required: true, validate: (v) => (/\s/.test(v) || v.startsWith('-') ? 'That is not a URL git can use.' : null) })
         if (!url) return
         const guess = url.replace(/[/\\]+$/, '').split(/[/\\:]/).pop().replace(/\.git$/, '')
-        const dir = await ask('Folder name', { value: guess, required: true, hint: `Cloned into ${data.workspace.name}`, validate: (v) => (/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(v) ? null : 'Use letters, digits, ".", "_" or "-".') })
+        const dir = await ask('Folder name', { value: guess, required: true, hint: `Cloned into ${workspace.name}${workspace.remote ? ' on ' + workspace.hostName : ''}`, validate: (v) => (/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(v) ? null : 'Use letters, digits, ".", "_" or "-".') })
         if (!dir) return
         cloning = true
         render()
         try {
-          await plugin.request('scm.clone', { url, dir }, { timeoutMs: 620000 })
+          await plugin.request('scm.clone', { url, dir, root }, { timeoutMs: 620000 })
         } catch (e) {
           showError(e.message || String(e))
         } finally {
@@ -2449,10 +2450,10 @@
         const where = $('where')
         if (!data) where.textContent = 'Loading…'
         else if (!ws) where.textContent = 'No workspace is focused. Open a folder or repository in Orca.'
-        else if (ws.remote) where.textContent = `${ws.name} is on a remote host; this panel only works on this computer.`
+        else if (data.problem) where.textContent = ws.name
         else {
           const changed = data.repos.reduce((n, r) => n + changeCount(r), 0)
-          where.replaceChildren(el('b', { textContent: ws.name }), ` · ${data.repos.length} ${data.repos.length === 1 ? 'repository' : 'repositories'}${data.truncated ? ' (first 50)' : ''}` +
+          where.replaceChildren(el('b', { textContent: ws.name }), `${ws.remote ? ' on ' + ws.hostName : ''} · ${data.repos.length} ${data.repos.length === 1 ? 'repository' : 'repositories'}${data.truncated ? ' (first 50)' : ''}` +
             `${changed ? ` · ${changed} change${changed === 1 ? '' : 's'}` : ''}${cloning ? ' · cloning…' : ''}` +
             `${workingAgents() ? ` · ${workingAgents()} agent${workingAgents() === 1 ? '' : 's'} working` : ''}`)
         }
@@ -2463,12 +2464,12 @@
         const caret = active?.tagName === 'TEXTAREA' ? [active.selectionStart, active.selectionEnd] : null
         const focusRow = active?.classList.contains('fname') ? active.closest('[data-diff]')?.dataset : null
         renderSummary()
-        const local = data?.workspace && !data.workspace.remote
+        const available = !!data?.root
         const viewButton = ib(fileView === 'list' ? 'tree' : 'list', fileView === 'list' ? 'Switch to Tree View' : 'Switch to List View', toggleFileView, null, 'file-view')
         viewButton.setAttribute('aria-label', 'Tree View')
         viewButton.setAttribute('aria-pressed', String(fileView === 'tree'))
         $('topTools').replaceChildren(
-          local ? ib('clone', 'Clone Repository…', clone, null, cloning ? 'spin' : '') : '',
+          available ? ib('clone', 'Clone Repository…', clone, null, cloning ? 'spin' : '') : '',
           viewButton,
           ib('filter', onlyChanged ? 'Show All Repositories' : 'Show Only Repositories With Changes', () => { onlyChanged = !onlyChanged; render() }, null, onlyChanged ? 'on' : ''),
           ib('collapse', 'Collapse All Repositories', () => { const expansion = currentRepoExpansion(); for (const r of data?.repos || []) expansion.set(r.path, false); render() }),
@@ -2476,8 +2477,10 @@
         )
 
         const list = $('repos')
-        $('filterRow').hidden = !local || !data.repos.length
-        if (data && local && !data.repos.length) {
+        $('filterRow').hidden = !available || !data.repos.length
+        if (data?.problem) {
+          list.replaceChildren(el('div', { className: 'note', role: 'status', textContent: data.problem }))
+        } else if (available && !data.repos.length) {
           list.replaceChildren(el('div', { className: 'note', textContent: 'No Git repositories found here. Clone one with the download button, or raise "Repository scan depth" in the plugin settings if they sit deeper.' }))
         } else {
           const q = filterQuery()
@@ -2525,9 +2528,10 @@
         if (repoPath) repoRefreshPending.add(repoPath)
         if (historyPath) historyRefreshPending.add(historyPath)
         if (refreshJob) return refreshJob
+        const version = workspaceVersion
         refreshJob = Promise.resolve().then(async () => {
           try {
-            do {
+            while (version === workspaceVersion) {
               const forced = forcePending
               const repoPaths = repoRefreshPending
               const historyPaths = historyRefreshPending
@@ -2535,10 +2539,14 @@
               repoRefreshPending = new Set()
               historyRefreshPending = new Set()
               historyStatusPaths = historyPaths
-              try { await readStatus(forced, historyPaths, repoPaths) } finally { historyStatusPaths = new Set() }
-            } while (forcePending || historyRefreshPending.size || repoRefreshPending.size)
+              await readStatus(forced, historyPaths, repoPaths)
+              if (!forcePending && !historyRefreshPending.size && !repoRefreshPending.size) break
+            }
           } finally {
-            refreshJob = null
+            if (version === workspaceVersion) {
+              historyStatusPaths = new Set()
+              refreshJob = null
+            }
           }
         })
         return refreshJob
@@ -2586,7 +2594,7 @@
             if (log && !log.loading) log.invalidated = true
           }
           if (!force && statusWorkspaceVersion === version && data && next.root === data.root &&
-              next.truncated === data.truncated && JSON.stringify(next.workspace) === JSON.stringify(data.workspace) &&
+              next.truncated === data.truncated && next.problem === data.problem && JSON.stringify(next.workspace) === JSON.stringify(data.workspace) &&
               next.repos.length === data.repos.length && next.repos.every((r, i) => r === data.repos[i])) {
             if (historyOpen && historyPaths.has(historyRepoPath)) renderHistory()
             return
@@ -2679,13 +2687,17 @@
         if (identity !== lastContextWorkspace) {
           lastContextWorkspace = identity
           workspaceVersion++
+          refreshJob = null
+          historyStatusPaths = new Set()
           repoCards.clear()
           fileGroups.clear()
           missingMessages.clear()
+          agents.clear()
           repoRefreshPending.clear()
           historyRefreshPending.clear()
           resetHistoryWorkspace()
-          renderHistory()
+          data = null
+          render()
         }
         cancelPreview()
         selection = { group: '', paths: new Set(), anchor: null }
@@ -2699,11 +2711,14 @@
       // Agents in the focused workspace (agent:read): count the working ones, re-check Git as soon as
       // one stops (it has usually just written files), and warn before committing under a busy agent.
       async function loadAgents() {
+        const version = workspaceVersion
         try {
           const list = (await window.orca.host.call('agents.list', {})).agents
+          if (version !== workspaceVersion) return
           agents.clear()
           list.forEach((a, i) => agents.set(a.terminalId || `#${i}`, a.state))
         } catch {
+          if (version !== workspaceVersion) return
           agents.clear() // older Orca or no access: just no agent info
         }
         renderSummary()

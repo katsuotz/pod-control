@@ -52,6 +52,21 @@ test('stale offsets, context rows and malformed hunks are refused', () => {
   assert.equal(selectHunkLines(original.replace('-old', '?old'), [1], 'stage'), null)
 })
 
+test('revert identifies exactly one complete block on both sides, skipping EOF markers', () => {
+  const marker = '\\ No newline at end of file'
+  const patch = hunk('@@ -9,4 +12,5 @@', '-old', '+new', '+extra', ' context', '-deleted', ' tail', '+last', marker)
+  assert.deepEqual(selectHunkLines(patch, [0, 1, 2], 'revert'), { oldStart: 9, oldEnd: 10, newStart: 12, newEnd: 14 })
+  assert.deepEqual(selectHunkLines(patch, [4], 'revert'), { oldStart: 11, oldEnd: 12, newStart: 15, newEnd: 15 })
+  assert.deepEqual(selectHunkLines(patch, [6], 'revert'), { oldStart: 13, oldEnd: 13, newStart: 16, newEnd: 17 })
+  for (const lines of [[0], [1, 2], [0, 1], [0, 1, 2, 4], [4, 6], [6, 7]]) {
+    assert.equal(selectHunkLines(patch, lines, 'revert'), null)
+  }
+  assert.deepEqual(selectHunkLines(hunk('@@ -0,0 +1 @@', '+only'), [0], 'revert'),
+    { oldStart: 1, oldEnd: 1, newStart: 1, newEnd: 2 })
+  assert.deepEqual(selectHunkLines(hunk('@@ -1 +0,0 @@', '-only'), [0], 'revert'),
+    { oldStart: 1, oldEnd: 2, newStart: 1, newEnd: 1 })
+})
+
 test('Git applies forward and reverse CRLF selections to the index', async t => {
   const repo = await mkdtemp(path.join(tmpdir(), 'workspace-selected-hunk-'))
   t.after(() => rm(repo, { recursive: true, force: true }))

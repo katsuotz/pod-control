@@ -174,7 +174,12 @@
       font-weight: 600;
     }
     .columns span { display: grid; align-items: center; padding: 0 16px; }
-    .columns span + span, .row.split > :last-child { border-left: 1px solid var(--border); }
+    .columns span + span, .row.split > .line:nth-child(2) { border-left: 1px solid var(--border); }
+    .columns.inline-actions, .patch.inline-actions .row.split {
+      grid-template-columns: minmax(0, 1fr) 24px minmax(0, 1fr);
+    }
+    .columns.inline-actions span + span, .patch.inline-actions .row.split > .line:nth-child(2) { grid-column: 3; }
+    .columns.inline-actions span:first-child, .patch.inline-actions .row.split > .line:first-child { border-right: 1px solid var(--border); }
     .patch { font: 13px/1.6 var(--mono); }
     .hunk { margin: 0; }
     .hunk h2 {
@@ -196,9 +201,16 @@
     .hunk-tools .discard { color: var(--remove); }
     .hunk-tools .confirm { background: #a62b37; color: white; }
     .hunk-tools .confirm:hover { background: #85202f; }
+    .change-tools { grid-area: 1 / 2; align-self: start; }
+    .change-tools button { width: 24px; min-height: 21px; padding: 0; color: var(--muted); }
+    .change-tools:not(.hovered, .focused, :focus-within) button { opacity: 0; }
+    .change-tools button:is(:hover, :focus-visible):not(:disabled) { background: var(--hover); color: var(--fg); }
+    .change-tools button:active:not(:disabled) { transform: scale(0.97); }
+    #undo-notice { display: flex; align-items: center; gap: 8px; color: var(--muted); }
+    #undo { border-color: var(--border); color: var(--fg); }
     .hunk.selecting h2 { position: sticky; top: 0; z-index: 1; }
     #columns:not([hidden]) + .patch .hunk h2 { top: var(--columns-height); }
-    .line.selected { box-shadow: inset 3px 0 var(--focus); background-image: linear-gradient(color-mix(in srgb, var(--focus) 14%, transparent) 0 100%); }
+    .line.selected { box-shadow: inset 3px 0 var(--focus); background-image: linear-gradient(color-mix(in srgb, var(--focus) 22%, transparent) 0 100%); }
     button.sign { align-self: start; padding: 0; min-height: 1.6em; font: inherit; border: 0; }
     button.sign:hover, button.sign:focus-visible, button.sign[aria-pressed="true"] { background: var(--focus); color: HighlightText; }
     .conflict { border-bottom: 1px solid var(--border); }
@@ -342,6 +354,10 @@
       <button id="collapse" type="button" hidden>Collapse unchanged lines</button>
       <button id="open" type="button" title="Open source file"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 6H6a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-6M14 4h6v6m0-6-9 9"/></svg>Open source</button>
     </div>
+    <div id="undo-notice" hidden>
+      <span role="status">Block reverted</span>
+      <button type="button" id="undo" title="Undo block revert (Ctrl+Z)" aria-keyshortcuts="Control+Z">Undo</button>
+    </div>
   </header>
   <p class="notice" id="warning" role="status" hidden></p>
   <p class="notice" id="error" role="status" hidden></p>
@@ -372,6 +388,9 @@
     </div>
     <p id="review-error" class="notice" role="status" hidden></p>
   </dialog>
+  <template id="revert-icon">
+    <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></svg>
+  </template>
   <script src="../shared/file-icons.js"></script>
   <script src="./syntax/highlight.js"></script>
   <script src="./word-diff.js"></script>
@@ -423,7 +442,7 @@
           if (/^(?:old mode|new mode|new file mode|deleted file mode) /.test(line)) metadata.push(line);
           continue;
         }
-        const sign = line[0];
+        const sign = line[0] ?? ' ';
         const offset = bodyIndex++;
         if (sign === '\\' && hunk.lines.length) hunk.lines.at(-1).noNewline = true;
         if (sign !== ' ' && sign !== '+' && sign !== '-') continue;
@@ -437,16 +456,17 @@
       return { hunks, added, removed, metadata, binary, digits: Math.max(2, String(maxNumber).length) };
     }
 
-    function hunkRows(lines, split) {
+    function hunkRows(lines, split, inlineActions) {
       const rows = [];
       let before = [];
       let after = [];
       const flush = () => {
+        const offsets = inlineActions ? [...before, ...after].map(line => line.offset) : null;
         for (let i = 0; i < Math.max(before.length, after.length); i++) {
           if (before[i] && after[i] && !before[i].pair) {
             before[i].pair = after[i].pair = { before: before[i].code, after: after[i].code };
           }
-          if (split) rows.push([before[i], after[i]]);
+          if (split) rows.push([before[i], after[i], offsets]);
         }
         before = [];
         after = [];
@@ -470,6 +490,10 @@
       return node;
     }
 
+    function canEditHunks() {
+      return preview.canEditHunks && !preview.commit && !preview.truncated;
+    }
+
     function renderLine(line, side) {
       if (!line) {
         const blank = element('div', 'line blank');
@@ -482,11 +506,11 @@
       if (side !== 'before') cell.append(element('span', 'number', line.newLine));
       const code = element('span', 'code', line.code);
       if (line.pair) code.pair = line.pair;
-      const selectable = tone && preview.canEditHunks && !preview.commit && !preview.truncated;
+      const selectable = tone && canEditHunks();
       const sign = element(selectable ? 'button' : 'span', 'sign', line.sign);
       if (selectable) {
         sign.dataset.offset = line.offset;
-        sign.title = 'Select ' + (line.sign === '+' ? 'added line ' + line.newLine : 'removed line ' + line.oldLine) + ' · Shift-click for a range';
+        sign.title = 'Select ' + (line.sign === '+' ? 'added line ' + line.newLine : 'removed line ' + line.oldLine) + ' · Shift-click or Shift+Enter for a range';
         sign.setAttribute('aria-label', sign.title);
         markSelected(cell, sign, lineSet?.index === line.hunkIndex && lineSet.lines.has(line.offset));
       }
@@ -561,7 +585,18 @@
     function renderRow(row, split) {
       if (!split) return renderLine(row, 'unified');
       const node = element('div', 'row split');
-      node.append(renderLine(row[0], 'before'), renderLine(row[1], 'after'));
+      const [before, after, lines] = row;
+      node.append(renderLine(before, 'before'), renderLine(after, 'after'));
+      if (lines) {
+        const line = before ?? after;
+        node.dataset.rollback = `rollback-${line.hunkIndex}-${lines[0]}`;
+        if (line.offset === lines[0]) {
+          const location = after ? 'After line ' + after.newLine : 'Before line ' + before.oldLine;
+          const tools = hunkTools(line.hunkIndex, { lines, location });
+          tools.id = node.dataset.rollback;
+          node.append(tools);
+        }
+      }
       return node;
     }
 
@@ -829,8 +864,6 @@
       if (button.ariaPressed === String(selected)) return;
       cell.classList.toggle('selected', selected);
       button.setAttribute('aria-pressed', String(selected));
-      const sign = selected ? '✓' : cell.classList.contains('add') ? '+' : '-';
-      if (button.textContent !== sign) button.textContent = sign;
     }
 
     function updateSelection(index) {
@@ -841,10 +874,17 @@
       for (const button of section.querySelectorAll('button.sign')) {
         markSelected(button.parentElement, button, !!selected?.has(Number(button.dataset.offset)));
       }
-      section.querySelector('.hunk-tools')?.resetActions();
+      section.querySelector('h2 .hunk-tools')?.resetActions();
     }
 
-    patch.addEventListener('click', event => {
+    patch.addEventListener('click', selectLine);
+    patch.addEventListener('keydown', event => {
+      if (!event.shiftKey || event.key !== 'Enter' || !event.target.matches('button.sign')) return;
+      event.preventDefault();
+      if (!event.repeat) selectLine(event);
+    });
+
+    function selectLine(event) {
       const button = event.target.closest('button.sign');
       if (!button || applyingHunk) return;
       const index = Number(button.closest('.hunk').dataset.hunkIndex);
@@ -866,20 +906,63 @@
       }
       if (!lines.size) lineSet = null;
       updateSelection(index);
-    });
+    }
 
-    function hunkTools(index) {
+    for (const type of ['mouseover', 'mouseout', 'focusin', 'focusout']) {
+      patch.addEventListener(type, event => {
+        const row = event.target.closest('[data-rollback]');
+        if (!row || row.contains(event.relatedTarget)) return;
+        const tools = document.getElementById(row.dataset.rollback);
+        tools?.classList.toggle(type.startsWith('mouse') ? 'hovered' : 'focused', !type.endsWith('out'));
+      });
+    }
+
+    async function editDiff(method, params, description) {
+      if (applyingHunk) return;
+      const state = requestState;
+      const selection = preview;
+      applyingHunk = true;
+      fields.undo.disabled = true;
+      for (const button of patch.querySelectorAll('.hunk-tools button')) button.disabled = true;
+      try {
+        await host.plugin.request(method, { id: state.id, ...params });
+        if (state === requestState && selection === preview) await refresh(state, true);
+      } catch (error) {
+        if (state === requestState && selection === preview) {
+          fields.error.dataset.operation = 'hunk';
+          setNotice(fields.error, 'Could not ' + description + '. ' + error.message);
+        }
+      } finally {
+        applyingHunk = false;
+        fields.undo.disabled = false;
+        for (const button of patch.querySelectorAll('.hunk-tools button')) button.disabled = false;
+      }
+    }
+
+    function undoBlock() {
+      if (preview?.undoToken) void editDiff('scm.undoBlock', { token: preview.undoToken }, 'undo block revert');
+    }
+    fields.undo.onclick = undoBlock;
+
+    function hunkTools(index, change) {
       const selection = preview;
       const state = requestState;
-      const tools = element('div', 'hunk-tools');
-      const stage = element('button', '', selection.staged ? 'Unstage hunk' : 'Stage hunk');
+      const tools = element('div', change ? 'hunk-tools change-tools' : 'hunk-tools');
+      const current = () => !applyingHunk && selection === preview && state === requestState && tools.isConnected;
+      if (change) {
+        const revert = element('button');
+        revert.title = 'Revert Block · Restore Before into After · ' + change.location;
+        revert.setAttribute('aria-label', revert.title);
+        revert.append(fields['revert-icon'].content.cloneNode(true));
+        revert.disabled = applyingHunk;
+        revert.onclick = () => {
+          if (current()) void editDiff('scm.revertBlock', { revision: selection.revision, index, lines: change.lines }, 'revert block');
+        };
+        tools.append(revert);
+        return tools;
+      }
+      const stage = element('button');
       const discard = element('button', 'discard', 'Discard');
-      const clear = element('button', '', 'Clear');
-      clear.onclick = () => {
-        lineSet = null;
-        updateSelection(index);
-        stage.focus({ preventScroll: true });
-      };
       stage.disabled = discard.disabled = applyingHunk;
       stage.onclick = () => apply(selection.staged ? 'unstage' : 'stage');
       discard.title = 'Discard this hunk…';
@@ -897,28 +980,22 @@
         const count = lineSet?.index === index ? lineSet.lines.size : 0;
         stage.textContent = (selection.staged ? 'Unstage ' : 'Stage ') + (count ? count + (count === 1 ? ' line' : ' lines') : 'hunk');
         tools.replaceChildren(stage);
-        if (count) tools.append(clear);
-        else if (!selection.staged) tools.append(discard);
+        if (count) {
+          const clear = element('button', '', 'Clear');
+          clear.onclick = () => {
+            lineSet = null;
+            updateSelection(index);
+            stage.focus({ preventScroll: true });
+          };
+          tools.append(clear);
+        } else if (!selection.staged) tools.append(discard);
       }
       tools.resetActions = reset;
-      async function apply(action) {
-        if (applyingHunk || selection !== preview || state !== requestState || !tools.isConnected) return;
-        applyingHunk = true;
+      function apply(action) {
+        if (!current()) return;
         reset();
-        for (const button of patch.querySelectorAll('.hunk-tools button')) button.disabled = true;
-        try {
-          const lines = lineSet?.index === index ? [...lineSet.lines].sort((a, b) => a - b) : undefined;
-          await host.plugin.request('scm.hunk', { id: state.id, revision: selection.revision, index, action, ...(lines && { lines }) });
-          if (selection === preview) await refresh(state, true);
-        } catch (error) {
-          if (selection === preview) {
-            fields.error.dataset.operation = 'hunk';
-            setNotice(fields.error, 'Could not ' + action + ' hunk. ' + error.message);
-          }
-        } finally {
-          applyingHunk = false;
-          for (const button of patch.querySelectorAll('.hunk-tools button')) button.disabled = false;
-        }
+        const lines = lineSet?.index === index ? [...lineSet.lines].sort((a, b) => a - b) : undefined;
+        void editDiff('scm.hunk', { revision: selection.revision, index, action, ...(lines && { lines }) }, action + ' hunk');
       }
       reset();
       return tools;
@@ -987,6 +1064,9 @@
         last ? String(last.oldStart + last.count - 1).length : 0));
       const fragment = document.createDocumentFragment();
       const split = layout === 'split';
+      const inlineActions = split && canEditHunks() && !preview.staged && preview.canRevertBlocks === true;
+      patch.classList.toggle('inline-actions', inlineActions);
+      fields.columns.classList.toggle('inline-actions', inlineActions);
       const virtualize = parsed.hunks.length > eagerHunkLimit ||
         parsed.hunks.reduce((total, hunk) => total + hunk.lines.length, 0) > 256;
       for (const [index, hunk] of parsed.hunks.entries()) {
@@ -995,7 +1075,7 @@
         section.dataset.hunkIndex = index;
         section.classList.toggle('selecting', lineSet?.index === index);
         const heading = element('h2', expanded && !hasHidden ? 'continuous' : '');
-        if (preview.canEditHunks && !preview.commit && !preview.truncated) {
+        if (canEditHunks()) {
           heading.className = 'actionable';
           mountControls(heading, () => {
             const location = element('span', 'location', hunk.header);
@@ -1005,7 +1085,7 @@
         } else heading.textContent = hunk.header;
         headings.push(heading);
         section.append(heading);
-        const rows = hunkRows(hunk.lines, split);
+        const rows = hunkRows(hunk.lines, split, inlineActions);
         section.diffFindRows = rows;
         if (rows.length > 128 || (virtualize && (index > 1 || rows.length > 24))) {
           appendBlocks(section, rows.length, (start, count) => rows.slice(start, start + count));
@@ -1032,6 +1112,7 @@
       if (fields.error.dataset.operation !== 'settings') setNotice(fields.error, '');
       lineSet = null;
       preview = { ...next, parsed: parsePatch(next.conflicts ? '' : next.text) };
+      fields['undo-notice'].hidden = !next.undoToken;
       gaps = next.truncated ? [] : hiddenRanges(preview.parsed, next.lineCount);
       if (fullView) for (const gap of gaps) gap.top = gap.count;
       const path = next.path.split('/');
@@ -1296,6 +1377,7 @@
       if (id && id === requestState?.id) return;
       requestState = null;
       preview = null;
+      fields['undo-notice'].hidden = true;
       imageView.reset();
       lineSet = null;
       diffFind.reset();
@@ -1339,8 +1421,15 @@
     }
 
     document.addEventListener('keydown', event => {
-      if (event.defaultPrevented || event.isComposing || event.ctrlKey || event.metaKey || reviewPicker.open ||
-          event.target.closest?.('input, textarea, select, [contenteditable="true"]')) return;
+      if (event.defaultPrevented || event.isComposing || event.metaKey || reviewPicker.open || event.target.isContentEditable ||
+          event.target.closest?.('input, textarea, select, [role="textbox"]')) return;
+      if (event.ctrlKey) {
+        if (preview?.undoToken && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'z') {
+          event.preventDefault();
+          if (!event.repeat) undoBlock();
+        }
+        return;
+      }
       if (!event.altKey && event.key === 'F7' && headings.length) {
         event.preventDefault();
         jumpTo((hunkIndex + (event.shiftKey ? -1 : 1) + headings.length) % headings.length);

@@ -81,6 +81,62 @@ test('a paired folder absent from workspace.list uses its exact ID, not a local 
   await assert.rejects(h['scm.run']({ repo: entry.path + '-other', action: 'stage', paths: [file] }), /Unknown repository/)
 })
 
+test('paired block reverts and undo stay on the original workspace and leave hunk staging intact', async t => {
+  const { client, root, repo, file, local, remote } = await fixture(t)
+  const h = client.handlers
+  const absolute = path.join(repo, file)
+  const before = 'old\nbetween\nremoved\ncontext\ntail\n'
+  const after = 'new\nbetween\ncontext\nadded\ntail\n'
+  await writeFile(absolute, before)
+  assert.equal((await git(repo, ['add', '--', file])).code, 0)
+  assert.equal((await git(repo, ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'base'])).code, 0)
+  await writeFile(absolute, after)
+  const [entry] = (await h['scm.status']()).repos
+  await h['scm.openDiff']({ repo: entry.path, path: file })
+  const tab = JSON.parse(await readFile(path.join(root, client.opened[0].path), 'utf8'))
+  const revert = ({ revision }, lines) => h['scm.revertBlock']({ ...tab, revision, index: 0, lines })
+  const undo = ({ undoToken }) => h['scm.undoBlock']({ ...tab, token: undoToken })
+  const first = await h['scm.preview'](tab)
+  assert.equal(first.canRevertBlocks, true)
+  client.id = local.id
+  await assert.rejects(revert(first, [0, 1]), /workspace changed/i)
+  assert.equal(await readFile(absolute, 'utf8'), after)
+  client.id = remote.id
+  await assert.rejects(revert(first, [0, 1, 3]), /complete changed block/)
+  await revert(first, [3])
+  assert.equal(await readFile(absolute, 'utf8'), 'new\nbetween\nremoved\ncontext\nadded\ntail\n')
+  assert.ok(client.events.some(e => e.name === 'scm.changed' && e.data.id === tab.id))
+  assert.ok(client.events.some(e => e.name === 'scm.refresh' && e.data.repo === entry.path))
+  const next = await h['scm.preview'](tab)
+  await assert.rejects(revert(first, [0, 1]), /changed|expired|refresh/i)
+  await revert(next, [0, 1])
+  const replaced = await h['scm.preview'](tab)
+  assert.equal(await readFile(absolute, 'utf8'), 'old\nbetween\nremoved\ncontext\nadded\ntail\n')
+  await revert(replaced, [3])
+  assert.equal(await readFile(absolute, 'utf8'), before)
+  const clean = await h['scm.preview'](tab)
+  assert.equal(clean.text, '')
+  assert.ok(clean.undoToken)
+  await assert.rejects(undo(next), /no longer available/)
+  client.id = local.id
+  await assert.rejects(undo(clean), /workspace changed/i)
+  assert.equal(await readFile(absolute, 'utf8'), before)
+  client.id = remote.id
+  await undo(clean)
+  assert.equal(await readFile(absolute, 'utf8'), 'old\nbetween\nremoved\ncontext\nadded\ntail\n')
+  await assert.rejects(undo(clean), /no longer available/)
+  await undo(replaced)
+  assert.equal(await readFile(absolute, 'utf8'), 'new\nbetween\nremoved\ncontext\nadded\ntail\n')
+  await undo(next)
+  assert.equal(await readFile(absolute, 'utf8'), after)
+  assert.equal((await git(repo, ['show', ':' + file])).stdout, before)
+  const restored = await h['scm.preview'](tab)
+  assert.equal(restored.undoToken, undefined)
+  await h['scm.hunk']({ ...tab, revision: restored.revision, index: 0, action: 'stage' })
+  assert.equal((await git(repo, ['show', ':' + file])).stdout, after)
+  assert.equal((await git(repo, ['diff', '--', file])).stdout, '')
+})
+
 test('returning to a paired workspace keeps its open diff and refreshes changes without rediscovering the host', async t => {
   const { client, root, repo, local, remote, file, calls } = await fixture(t)
   const h = client.handlers

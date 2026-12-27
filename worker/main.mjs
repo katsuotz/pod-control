@@ -396,6 +396,8 @@ export function registerScm(orca, showDiff, busy, session) {
   const previews = new Map()
   const previewCache = new Map()
   let previewCacheBytes = 0
+  const reverts = new Map()
+  let revertBytes = 0
   const output = [] // every command we ran, for "Show Git Output"
 
   function record(cwd, args, r) {
@@ -1267,7 +1269,10 @@ export function registerScm(orca, showDiff, busy, session) {
       truncated,
       ...(patchLength ? { patchLength } : {}),
       ...(context ? { lineCount: context.lineCount } : {}),
-      ...(complete && context && editableHunks(source, patch) ? { canEditHunks: true } : {}),
+      ...(complete && context && editableHunks(source, patch) ? {
+        canEditHunks: true,
+        ...(!selection.staged && source.disk?.info.nlink === 1n ? { canRevertBlocks: true } : {})
+      } : {}),
       ...(conflict ? { conflicts: conflict.blocks.map(({ start, end, eol, ...details }) => details) } : {}),
       ...(image ? { image } : {}),
       revision: createHash('sha256').update(selection.token).update(source.key).update(patch)
@@ -1296,7 +1301,9 @@ export function registerScm(orca, showDiff, busy, session) {
   orca.panels.handle('scm.preview', async ({ id, revision } = {}) => {
     const selection = selectedPreview(id)
     const { response } = await loadPreview(id, selection)
+    const undoToken = reverts.has(selection.undoToken) ? selection.undoToken : undefined
     if (revision === response.revision) return { unchanged: true }
+    if (undoToken) return { ...response, undoToken }
     if (selection.review) {
       const files = await commitFiles(selection.repo, selection.commit)
       if (selection !== selectedPreview(id)) throw fail('unavailable', 'The selected file changed. Refresh the diff.')
@@ -1379,10 +1386,9 @@ export function registerScm(orca, showDiff, busy, session) {
     })
   })
 
-  async function updateConflictFile(id, selection, cached, replacement, markMutation) {
-    const { disk, text } = cached.conflict
+  async function replaceWorkingFile(id, selection, disk, replacement, verify, markMutation) {
     const { absolute } = disk
-    const temporary = path.join(path.dirname(absolute), `.orca-conflict-${randomUUID()}.tmp`)
+    const temporary = path.join(path.dirname(absolute), `.orca-edit-${randomUUID()}.tmp`)
     await checkDiffPath(selection.repo, selection.file)
     const handle = await open(temporary, 'wx', 0o600)
     let replaced = false
@@ -1393,10 +1399,9 @@ export function registerScm(orca, showDiff, busy, session) {
       } finally {
         await handle.close()
       }
-      const current = await previewSource(selection)
-      if (current.key !== cached.key || !current.disk || current.disk.info.nlink > 1n || await readWorkingFile(current.disk) !== text ||
-        selectedPreview(id) !== selection) {
-        throw fail('conflict', 'The conflict changed. Refresh the diff.')
+      await verify()
+      if ((await workingFile(selection.repo, selection.file))?.key !== disk.key || selectedPreview(id) !== selection) {
+        throw fail('conflict', 'The selected file changed. Refresh the diff.')
       }
       markMutation()
       await rename(temporary, absolute)
@@ -1420,7 +1425,12 @@ export function registerScm(orca, showDiff, busy, session) {
       const { blocks, text: contents } = cached.conflict
       const replacement = replaceConflictBlock(contents, blocks[index], choice, text)
       if (Buffer.byteLength(replacement) > MAX_PREVIEW_SIZE) throw fail('invalid_params', 'The resolved file is too large.')
-      await updateConflictFile(id, selection, cached, replacement, markMutation)
+      await replaceWorkingFile(id, selection, cached.conflict.disk, replacement, async () => {
+        const current = await previewSource(selection)
+        if (current.key !== cached.key || !current.disk || current.disk.info.nlink > 1n || await readWorkingFile(current.disk) !== contents) {
+          throw fail('conflict', 'The conflict changed. Refresh the diff.')
+        }
+      }, markMutation)
       invalidateEditedPreview(id, selection)
     })
   })
@@ -1438,6 +1448,97 @@ export function registerScm(orca, showDiff, busy, session) {
       ...(action === 'stage' ? [] : ['-R']), '-']
     return run(args, undefined, header + hunk)
   }
+
+  function lineOffset({ text, offsets, lineCount }, line) {
+    if (line < 1 || line > lineCount + 1) throw fail('conflict', 'The block no longer matches the file.')
+    if (line === lineCount + 1) return text.length
+    const page = Math.floor((line - 1) / CONTEXT_PAGE)
+    let offset = offsets[page]
+    for (let i = page * CONTEXT_PAGE + 1; i < line; i++) offset = text.indexOf('\n', offset) + 1
+    return offset
+  }
+
+  async function verifyBlockBase({ repo, file }, base) {
+    const [index, attrs] = await Promise.all([
+      git(repo, ['--literal-pathspecs', 'ls-files', '--stage', '-z', '--', file]),
+      git(repo, ['check-attr', '-z', '--all', '--', file])
+    ])
+    if (index.code || attrs.code || index.stdout !== `${base.mode} ${base.oid} 0\t${file}\0` || attrs.stdout !== base.attributes) {
+      throw fail('conflict', 'The index or file attributes changed. Refresh the diff.')
+    }
+  }
+
+  const digest = text => createHash('sha256').update(text).digest('hex')
+
+  orca.panels.handle('scm.undoBlock', async ({ id, token } = {}) => {
+    const selection = selectedPreview(id)
+    const edit = reverts.get(token)
+    if (!edit || selection.undoToken !== token) throw fail('unavailable', 'This revert is no longer available to undo.')
+    return runAction(selection.repo, 'undoBlock', async (_, markMutation) => {
+      await selection.pending
+      const disk = await workingFile(selection.repo, selection.file)
+      const text = disk?.info.nlink === 1n && disk.info.mode === edit.mode && disk.info.size <= MAX_PREVIEW_SIZE
+        ? await readWorkingFile(disk) : null
+      if (text == null || digest(text) !== edit.expected) {
+        throw fail('conflict', 'The file changed after the revert. Undo would overwrite newer edits.')
+      }
+      const restored = text.slice(0, edit.start) + edit.removed.toString() + text.slice(edit.end)
+      await replaceWorkingFile(id, selection, disk, restored, () => verifyBlockBase(selection, edit.base), markMutation)
+      reverts.delete(token)
+      revertBytes -= edit.bytes
+      selection.undoToken = edit.previous
+      invalidateEditedPreview(id, selection)
+    })
+  })
+
+  orca.panels.handle('scm.revertBlock', async ({ id, revision, index, lines } = {}) => {
+    const selection = selectedPreview(id)
+    if (!previewRevision(id, revision).response.canRevertBlocks || !Number.isSafeInteger(index) || index < 0) {
+      throw fail('invalid_params', 'Block revert is unavailable for this diff.')
+    }
+    return runAction(selection.repo, 'revertBlock', async (_, markMutation) => {
+      await selection.pending
+      const live = await loadPreview(id, selection, { verify: true })
+      if (live.response.revision !== revision || !live.response.canRevertBlocks || selectedPreview(id) !== selection) {
+        throw fail('conflict', 'The block changed. Refresh the diff.')
+      }
+      const hunk = splitHunks(live.patch).hunks[index]
+      const range = selectHunkLines(hunk, lines, 'revert')
+      if (!range) throw fail('invalid_params', 'Select one complete changed block.')
+      const source = await previewSource(selection)
+      if (source.key !== live.key || source.disk?.info.nlink !== 1n) throw fail('conflict', 'The file changed. Refresh the diff.')
+      const base = { ...source.index, attributes: source.attributes }
+      const blob = await git(selection.repo, ['cat-file', '--filters', `--path=${selection.file}`, base.oid],
+        { maxOutput: MAX_PREVIEW_SIZE + 1 })
+      const before = blob.code === 0 && blob.stdout.length <= MAX_PREVIEW_SIZE && !blob.stdout.includes('\uFFFD')
+        ? indexLines(blob.stdout) : null
+      if (!before) throw fail('unavailable', 'Cannot safely read the Before version of this block.')
+      const original = before.text.slice(lineOffset(before, range.oldStart), lineOffset(before, range.oldEnd))
+      const start = lineOffset(live.context, range.newStart)
+      const end = lineOffset(live.context, range.newEnd)
+      const { text } = live.context
+      const replacement = text.slice(0, start) + original + text.slice(end)
+      if (Buffer.byteLength(replacement) > MAX_PREVIEW_SIZE) throw fail('unavailable', 'This block is too large to undo safely.')
+      const token = randomUUID()
+      // Keep only the inverse splice, not the backing string of the entire preview.
+      const removed = Buffer.from(text.slice(start, end))
+      const edit = {
+        start, end: start + original.length, removed, expected: digest(replacement),
+        mode: source.disk.info.mode, base, bytes: removed.length + 2 * base.attributes.length,
+        previous: selection.undoToken
+      }
+      await replaceWorkingFile(id, selection, source.disk, replacement, () => verifyBlockBase(selection, base), markMutation)
+      while (reverts.size >= 32 || revertBytes + edit.bytes > MAX_PREVIEW_CACHE) {
+        const oldest = reverts.keys().next().value
+        revertBytes -= reverts.get(oldest).bytes
+        reverts.delete(oldest)
+      }
+      reverts.set(token, edit)
+      revertBytes += edit.bytes
+      selection.undoToken = token
+      invalidateEditedPreview(id, selection)
+    })
+  })
 
   orca.panels.handle('scm.hunk', async ({ id, revision, index, action, lines } = {}) => {
     if (!Number.isSafeInteger(index) || index < 0 || !['stage', 'unstage', 'discard'].includes(action) ||

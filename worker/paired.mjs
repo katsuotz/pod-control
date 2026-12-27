@@ -215,7 +215,8 @@ export function connectWorkspaces(orca, create, run = execute) {
     return result
   }
 
-  const writes = new Set(['scm.run', 'scm.clone', 'scm.hunk', 'scm.resolveConflict', 'scm.generateMessage', 'scm.readMessage'])
+  const writes = new Set(['scm.run', 'scm.clone', 'scm.hunk', 'scm.revertBlock', 'scm.undoBlock', 'scm.resolveConflict',
+    'scm.generateMessage', 'scm.readMessage'])
   async function localWrite(id, handle, params) {
     if (!id || await focusedId() !== id || current?.id !== id || current.environment) throw changed()
     return handle(params)

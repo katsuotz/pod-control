@@ -4,7 +4,7 @@
   "id": "pod-control",
   "name": "Pod Control",
   "icon": "assets/orca-mascot.png",
-  "version": "1.0.2",
+  "version": "1.1.0",
   "description": "Multi-repo Git source control in a VS Code-style sidebar. Review code and image diffs, stage individual lines, resolve merge conflicts, and search commit history.",
   "repository": "https://github.com/katsuotz/pod-control",
   "cover": {
